@@ -78,11 +78,12 @@ assert.equal(bridgeContext.window.IDMMap.setGameplayOverlays({
   ],
 }), true);
 const snapshot = bridgeContext.window.IDMMap.getGameplayOverlaySnapshot();
-assert.deepEqual(JSON.parse(JSON.stringify(snapshot.routes[0].coordinates)), routeCoordinates, "GeoJSON road route geometry is preserved verbatim");
-assert.equal(snapshot.routes[0].properties.route_color, expected.driver_car, "E-hailing route uses the car color");
-assert.equal(snapshot.routes[1].properties.route_color, expected.restaurant, "Food route uses the restaurant color");
-assert.equal(snapshot.routes[2].properties.route_color, expected.parcel, "Parcel route uses the parcel color");
-assert.equal(snapshot.routes[3].properties.route_color, expected.express, "Express route uses the truck color");
+const routeById = Object.fromEntries(snapshot.routes.map((route) => [route.id, route]));
+assert.deepEqual(JSON.parse(JSON.stringify(routeById["route:route-7"].coordinates)), routeCoordinates, "GeoJSON road route geometry is preserved verbatim");
+assert.equal(routeById["route:route-7"].properties.route_color, expected.driver_car, "E-hailing route uses the car color");
+assert.equal(routeById["route:route-food"].properties.route_color, expected.restaurant, "Food route uses the restaurant color");
+assert.equal(routeById["route:route-parcel"].properties.route_color, expected.parcel, "Parcel route uses the parcel color");
+assert.equal(routeById["route:route-express"].properties.route_color, expected.express, "Express route uses the truck color");
 assert.equal(snapshot.markers.find((marker) => marker.id === "marker:passenger-7").properties.icon, "passenger");
 assert.equal(snapshot.markers.find((marker) => marker.id === "marker:pickup-7").properties.icon, "pickup");
 assert.equal(snapshot.markers.find((marker) => marker.id === "marker:dropoff-7").properties.icon, "dropoff");

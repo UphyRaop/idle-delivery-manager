@@ -49,7 +49,13 @@
 
   function routeColorForService(service) {
     const iconId = serviceToRouteIcon[String(service || "")] || "rider_bicycle";
-    return icons[iconId].color;
+    return colorForKind(iconId, service);
+  }
+
+  function colorForKind(kind, service) {
+    const requested = String(kind || "");
+    const iconId = icons[requested] ? requested : iconIdFor(kind, service);
+    return icons[iconId] ? icons[iconId].color : null;
   }
 
   function svgFor(iconId, options) {
@@ -86,6 +92,7 @@
     registry: icons,
     iconIds: Object.freeze(Object.keys(icons)),
     iconIdFor: iconIdFor,
+    colorForKind: colorForKind,
     routeColorForService: routeColorForService,
     svgFor: svgFor,
     markerVisibleDiameter: markerVisibleDiameter,
