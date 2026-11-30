@@ -78,6 +78,19 @@
     return true;
   }
 
+  function gameplayOverlaysAboveBasemapLabels(layers, casingId, routeId, markerId) {
+    if (!Array.isArray(layers)) return false;
+    const indexOf = function (id) { return layers.findIndex(function (layer) { return layer.id === id; }); };
+    const casingIndex = indexOf(casingId);
+    const routeIndex = indexOf(routeId);
+    const markerIndex = indexOf(markerId);
+    if (casingIndex < 0 || routeIndex < 0 || markerIndex < 0) return false;
+    const highestBasemapSymbolIndex = layers.reduce(function (highest, layer, index) {
+      return layer.type === "symbol" && layer.id !== markerId ? Math.max(highest, index) : highest;
+    }, -1);
+    return casingIndex > highestBasemapSymbolIndex && routeIndex > casingIndex && markerIndex > routeIndex;
+  }
+
   function areMarkersAboveLabels(layers, markerId) {
     if (!Array.isArray(layers)) return false;
     const markerIndex = layers.findIndex(function (layer) { return layer.id === markerId; });
@@ -98,5 +111,9 @@
     markerVisibleDiameter: markerVisibleDiameter,
     markerHitTarget: markerHitTarget,
   });
-  root.IDMMapLayering = { promote: promote, areMarkersAboveLabels: areMarkersAboveLabels };
+  root.IDMMapLayering = {
+    promote: promote,
+    areMarkersAboveLabels: areMarkersAboveLabels,
+    gameplayOverlaysAboveBasemapLabels: gameplayOverlaysAboveBasemapLabels,
+  };
 })(window);

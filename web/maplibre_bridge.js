@@ -667,13 +667,21 @@
     else map.addLayer(layer);
   }
 
-  // Base style labels are MapLibre symbol layers and can be drawn after an
-  // overlay inserted before the first symbol. Keep markers above every
-  // basemap label regardless of provider style ordering or reloads.
+  // MapLibre draws layers in style order. Routes inserted before the first
+  // symbol can be covered by opaque road-label sprites at street zoom. Keep
+  // the route casing and centerline above every basemap layer, then keep the
+  // gameplay marker layer above both routes and labels. This is re-applied
+  // after each style load without moving layers on ordinary simulation ticks.
   function placeGameplayMarkersAboveBasemap() {
     if (!map) return false;
-    if (window.IDMMapLayering) return window.IDMMapLayering.promote(map, [GAME_MARKER_LAYER]);
-    if (map.getLayer(GAME_MARKER_LAYER)) map.moveLayer(GAME_MARKER_LAYER);
+    const layers = map.getStyle() && Array.isArray(map.getStyle().layers) ? map.getStyle().layers : [];
+    const ordered = window.IDMMapLayering && window.IDMMapLayering.gameplayOverlaysAboveBasemapLabels
+      ? window.IDMMapLayering.gameplayOverlaysAboveBasemapLabels(layers, GAME_ROUTE_CASING_LAYER, GAME_ROUTE_LAYER, GAME_MARKER_LAYER)
+      : false;
+    if (ordered) return true;
+    const overlayOrder = [GAME_ROUTE_CASING_LAYER, GAME_ROUTE_LAYER, GAME_MARKER_LAYER];
+    if (window.IDMMapLayering) return window.IDMMapLayering.promote(map, overlayOrder);
+    overlayOrder.forEach(function (id) { if (map.getLayer(id)) map.moveLayer(id); });
     return true;
   }
 
@@ -945,6 +953,9 @@
       dynamicRiderCount: renderedRiderMarkers.size,
       sourcesReady: Boolean(map && map.getSource(GAME_ROUTES_SOURCE) && map.getSource(GAME_MARKERS_SOURCE)),
       layersReady: Boolean(map && map.getLayer(GAME_ROUTE_LAYER) && map.getLayer(GAME_MARKER_LAYER)),
+      routeLayersAboveBasemapLabels: window.IDMMapLayering && window.IDMMapLayering.gameplayOverlaysAboveBasemapLabels
+        ? window.IDMMapLayering.gameplayOverlaysAboveBasemapLabels(layers, GAME_ROUTE_CASING_LAYER, GAME_ROUTE_LAYER, GAME_MARKER_LAYER)
+        : false,
       markerLayersAboveBasemapLabels: window.IDMMapLayering ? window.IDMMapLayering.areMarkersAboveLabels(layers, GAME_MARKER_LAYER) : false,
     };
   }

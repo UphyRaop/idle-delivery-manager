@@ -67,6 +67,7 @@ jobs:
         run: |
           node tests/map_attribution_test.js
           node tests/map_overlay_layers_test.js
+          node tests/route_visibility_test.js
           node tests/map_icon_registry_test.js
           node tests/rider_tracking_test.js
           node tests/dynamic_route_colors_test.js
