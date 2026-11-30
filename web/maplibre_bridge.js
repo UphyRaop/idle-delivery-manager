@@ -454,7 +454,7 @@
         element.className = "idm-map-rider-marker";
         element.setAttribute("role", "img");
         // The outer marker button area remains 48×48 while the shared SVG
-        // draws a 36px solid category circle. This keeps touch targets
+        // draws a 24px solid category circle. This keeps touch targets
         // consistent with the static GeoJSON symbols below.
         element.style.width = "48px";
         element.style.height = "48px";
@@ -584,7 +584,7 @@
         layout: {
           "icon-image": ["get", "icon"],
           // A 48px transparent SVG viewport is the hit box. The colored
-          // circle inside remains 36px at all zoom levels.
+          // circle inside remains 24px at all zoom levels.
           "icon-size": 1,
           "icon-anchor": "center",
           "icon-allow-overlap": true,

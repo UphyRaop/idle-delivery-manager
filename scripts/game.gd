@@ -1431,8 +1431,8 @@ func _layout_ui() -> void:
 		speed_button.add_theme_font_size_override("font_size", maxi(1, int(round(11.0 * css_to_ui.y))))
 		_resize_compact_visual(speed_button, Vector2(maxf(24.0 * css_to_ui.x, segment_width - 6.0 * css_to_ui.x), ThemeService.map_ui_size("speed_strip") * css_to_ui.y))
 
-	# Put the six individual controls against the right map edge. Landscape
-	# uses two rows so they fit above the bottom sheet without obscuring it.
+	# Keep the seven actions in a vertical stack except on very short landscape
+	# viewports, where a compact grid avoids clipping under the rotate prompt.
 	var control_scale := css_to_ui.x
 	var control_layout := _map_control_layout_for(viewport_size, safe_insets, control_scale)
 	map_controls.columns = int(control_layout["columns"])
