@@ -46,8 +46,12 @@
   let blockRects = [];
   let mapLoadAttempts = 0;
   let followTarget = null;
+  let followedRiderId = "";
+  let followGestureCancelled = false;
   let followFrame = 0;
   let lastFollowTime = 0;
+  const riderProgressSnapshots = new Map();
+  const trackingDiagnostics = { bridgeUpdates: 0, followFrames: 0, offscreenFrames: 0, maxOffsetPx: 0, maxPreFollowOffsetPx: 0, animationRestarts: 0, lastOffsetPx: 0, lastFrameGapMs: 0 };
   const blockedPointers = new Set();
   const attributionPointers = new Map();
   const activePointers = new Map();
@@ -58,6 +62,7 @@
   let gameplayRoutes = emptyFeatureCollection();
   let gameplayMarkers = emptyFeatureCollection();
   let gameplayRiders = new Map();
+  let gameplayRiderRoutes = new Map();
   const renderedRiderMarkers = new Map();
   let gameplayRouteSignature = "";
   let gameplayMarkerSignature = "";
@@ -182,14 +187,28 @@
 
       // Any genuine map gesture cancels partner following. Synthetic gestures
       // forwarded by Godot reach the same handlers, while blocked UI gestures do not.
-      ["dragstart", "rotatestart", "pitchstart", "wheel"].forEach(function (name) {
-        map.on(name, stopFollow);
-      });
-      map.on("touchstart", function (event) {
-        if (event && event.originalEvent && event.originalEvent.touches) stopFollow();
+      map.on("dragstart", function (event) {
+        const touches = event && event.originalEvent && event.originalEvent.touches;
+        // MapLibre may report the start of a two-finger gesture through its
+        // drag handler. Keep Follow engaged for pinch zoom; a one-finger pan
+        // remains the explicit gesture that exits follow mode.
+        if (!touches || touches.length < 2) stopFollow();
       });
       window.addEventListener("resize", function () {
         if (map) map.resize();
+      }, { passive: true });
+      document.addEventListener("visibilitychange", function () {
+        lastFollowTime = 0;
+        const now = performance.now();
+        riderProgressSnapshots.forEach(function (sample) {
+          sample.previous = sample.current;
+          sample.buffer = null;
+          if (sample.current) sample.current.receivedAt = now;
+        });
+        if (document.hidden) {
+          if (followFrame) window.cancelAnimationFrame(followFrame);
+          followFrame = 0;
+        } else scheduleRiderFrame();
       }, { passive: true });
     } catch (error) {
       map = null;
@@ -438,12 +457,143 @@
         accessibleLabel: String(marker.accessibleLabel || marker.label || "").slice(0, 80),
         iconId: window.IDMMapIcons ? window.IDMMapIcons.iconIdFor(kind, marker.service) : "rider_bicycle",
         selected: Boolean(marker.selected),
+        routeActive: Boolean(marker.routeActive),
+        routePhase: String(marker.routePhase || ""),
+        routeProgress: Number.isFinite(Number(marker.routeProgress)) ? Math.max(0, Number(marker.routeProgress)) : 0,
       });
     });
     return result;
   }
 
-  function syncDynamicRiderMarkers() {
+  function setRenderedRiderPosition(rendered, coordinates) {
+    if (!coordinates || coordinates.length < 2) return;
+    if (!rendered.coordinates || rendered.coordinates[0] !== coordinates[0] || rendered.coordinates[1] !== coordinates[1]) {
+      rendered.marker.setLngLat(coordinates);
+      rendered.coordinates = coordinates.slice(0, 2);
+    }
+  }
+
+  function visualRiderCoordinates(id, rider, timestamp) {
+    const route = gameplayRiderRoutes.get(id);
+    const sample = riderProgressSnapshots.get(id);
+    if (!rider.routeActive || !route || route.phase !== rider.routePhase || !sample || !window.IDMRiderTracking) return rider.coordinates;
+    const progress = window.IDMRiderTracking.bufferProgress(sample.buffer, timestamp, document.hidden);
+    const routeTime = progress ? progress.progress : rider.routeProgress;
+    return window.IDMRiderTracking.sampleRoute(route, routeTime) || rider.coordinates;
+  }
+
+  function mapUsableBounds() {
+    if (!map) return null;
+    const element = map.getContainer();
+    const rect = element.getBoundingClientRect();
+    const width = element.clientWidth || rect.width;
+    const height = element.clientHeight || rect.height;
+    if (!(width > 0 && height > 0)) return null;
+    const centerX = rect.left + width / 2;
+    const middleY = rect.top + height / 2;
+    let top = 8;
+    let bottom = height - 8;
+    blockRects.forEach(function (block) {
+      if (centerX < block.x || centerX > block.x + block.width) return;
+      const localTop = block.y - rect.top;
+      const localBottom = localTop + block.height;
+      if (localBottom <= height / 2) top = Math.max(top, localBottom + 8);
+      else if (localTop >= height / 2) bottom = Math.min(bottom, localTop - 8);
+    });
+    if (bottom <= top + 24) { top = 8; bottom = height - 8; }
+    return { width: width, height: height, top: top, bottom: bottom, anchor: [width / 2, (top + bottom) / 2] };
+  }
+
+  function riderInterpolationPending(timestamp) {
+    if (!window.IDMRiderTracking) return false;
+    let pending = false;
+    gameplayRiders.forEach(function (rider, id) {
+      if (!rider.routeActive) return;
+      const state = riderProgressSnapshots.get(id);
+      if (!state || !state.buffer || document.hidden) return;
+      const progress = window.IDMRiderTracking.bufferProgress(state.buffer, timestamp, false);
+      if (progress && progress.alpha < 1) pending = true;
+    });
+    return pending;
+  }
+
+  function followCameraNeedsFrame() {
+    if (!map) return false;
+    if (followTarget) return true;
+    if (!followedRiderId) return false;
+    const rider = gameplayRiders.get(followedRiderId);
+    if (!rider) return true;
+    const bounds = mapUsableBounds();
+    if (!bounds) return false;
+    const coordinates = visualRiderCoordinates(followedRiderId, rider, performance.now());
+    const point = map.project(coordinates);
+    return Math.hypot(point.x - bounds.anchor[0], point.y - bounds.anchor[1]) > 0.5;
+  }
+
+  function followMapToRider(coordinates, elapsed) {
+    if (!map || !coordinates) return false;
+    const bounds = mapUsableBounds();
+    if (!bounds) return false;
+    const point = map.project(coordinates);
+    const anchor = bounds.anchor;
+    const errorX = point.x - anchor[0];
+    const errorY = point.y - anchor[1];
+    const error = Math.hypot(errorX, errorY);
+    trackingDiagnostics.maxPreFollowOffsetPx = Math.max(trackingDiagnostics.maxPreFollowOffsetPx, error);
+    const blend = window.IDMRiderTracking ? window.IDMRiderTracking.cameraBlend(error, elapsed) : 1;
+    if (blend > 0) {
+      const center = map.unproject([bounds.width / 2 + errorX * blend, bounds.height / 2 + errorY * blend]);
+      // Center-only jumpTo is intentionally used instead of restarting easeTo
+      // on every simulation sample; zoom, bearing and pitch remain untouched.
+      map.jumpTo({ center: [center.lng, center.lat] });
+    }
+    const after = map.project(coordinates);
+    const offset = Math.hypot(after.x - anchor[0], after.y - anchor[1]);
+    trackingDiagnostics.followFrames += 1;
+    trackingDiagnostics.lastOffsetPx = offset;
+    trackingDiagnostics.maxOffsetPx = Math.max(trackingDiagnostics.maxOffsetPx, offset);
+    if (after.x < 0 || after.y < bounds.top || after.x > bounds.width || after.y > bounds.bottom) trackingDiagnostics.offscreenFrames += 1;
+    return offset > 0.5;
+  }
+
+  function scheduleRiderFrame() {
+    if (!map || document.hidden || (mapRoot && mapRoot.style.display === "none") || followFrame) return;
+    if (!followCameraNeedsFrame() && !riderInterpolationPending(performance.now())) return;
+    followFrame = window.requestAnimationFrame(updateRiderFrame);
+  }
+
+  function updateRiderFrame(timestamp) {
+    followFrame = 0;
+    if (!map || document.hidden) return;
+    const elapsed = lastFollowTime ? Math.min(0.1, Math.max(0, (timestamp - lastFollowTime) / 1000)) : 1 / 60;
+    trackingDiagnostics.lastFrameGapMs = lastFollowTime ? timestamp - lastFollowTime : 0;
+    lastFollowTime = timestamp;
+    let followCoordinates = null;
+    gameplayRiders.forEach(function (rider, id) {
+      const rendered = renderedRiderMarkers.get(id);
+      if (!rendered) return;
+      const coordinates = visualRiderCoordinates(id, rider, timestamp);
+      setRenderedRiderPosition(rendered, coordinates);
+      if (id === followedRiderId) followCoordinates = coordinates;
+    });
+    if (followedRiderId && !gameplayRiders.has(followedRiderId)) stopFollow();
+    if (followCoordinates) followMapToRider(followCoordinates, elapsed);
+    else if (followTarget) followMapToRider(followTarget, elapsed);
+    else lastFollowTime = 0;
+    if ((followedRiderId || followTarget) && (followCoordinates || followTarget)) {
+      if (followCoordinates) {
+        const bounds = mapUsableBounds();
+        const p = map.project(followCoordinates);
+        if (bounds && Math.hypot(p.x - bounds.anchor[0], p.y - bounds.anchor[1]) > 0.5) {
+          followFrame = window.requestAnimationFrame(updateRiderFrame);
+          return;
+        }
+      }
+    }
+    if (riderInterpolationPending(timestamp + 0.01)) followFrame = window.requestAnimationFrame(updateRiderFrame);
+  }
+
+  function syncDynamicRiderMarkers(deferMovingPositions) {
     if (!map || !window.maplibregl || typeof window.maplibregl.Marker !== "function" || !window.IDMMapIcons) return false;
     const wanted = new Set();
     gameplayRiders.forEach(function (rider, id) {
@@ -467,16 +617,18 @@
         element.style.willChange = "transform";
         element.style.zIndex = "10";
         const marker = new window.maplibregl.Marker({ element: element, anchor: "center" }).setLngLat(rider.coordinates).addTo(map);
-        rendered = { marker: marker, element: element, coordinates: null };
+      rendered = { marker: marker, element: element, coordinates: null, iconSignature: "" };
         renderedRiderMarkers.set(id, rendered);
       }
       const active = rider.status === "busy" || rider.kind === "rider_active";
-      rendered.element.innerHTML = window.IDMMapIcons.svgFor(rider.iconId, { active: active, selected: rider.selected });
-      rendered.element.setAttribute("aria-label", (active ? "Active partner " : "Available partner ") + id + (rider.service ? " · " + rider.service.replaceAll("_", " ") : ""));
-      if (!rendered.coordinates || rendered.coordinates[0] !== rider.coordinates[0] || rendered.coordinates[1] !== rider.coordinates[1]) {
-        rendered.marker.setLngLat(rider.coordinates);
-        rendered.coordinates = rider.coordinates.slice();
+      const iconSignature = [rider.iconId, active, rider.selected].join("|");
+      if (rendered.iconSignature !== iconSignature) {
+        rendered.element.innerHTML = window.IDMMapIcons.svgFor(rider.iconId, { active: active, selected: rider.selected });
+        rendered.element.setAttribute("aria-label", (active ? "Active partner " : "Available partner ") + id + (rider.service ? " · " + rider.service.replaceAll("_", " ") : ""));
+        rendered.iconSignature = iconSignature;
       }
+      const visual = visualRiderCoordinates(id, rider, performance.now());
+      if (!(deferMovingPositions && rider.routeActive)) setRenderedRiderPosition(rendered, visual || rider.coordinates);
     });
     renderedRiderMarkers.forEach(function (rendered, id) {
       if (wanted.has(id)) return;
@@ -626,6 +778,11 @@
     const nextRoutes = routeFeatureCollection(value.routes);
     const nextMarkers = markerFeatureCollection(value.markers);
     const nextRiders = riderMarkerMap(value.markers);
+    const nextRiderRoutes = new Map();
+    (Array.isArray(value.riderRoutes) ? value.riderRoutes : []).forEach(function (route) {
+      if (!route || typeof route.id !== "string" || typeof route.phase !== "string" || !window.IDMRiderTracking || !window.IDMRiderTracking.validRoute(route)) return;
+      nextRiderRoutes.set(route.id, { phase: route.phase, coordinates: route.coordinates.map(function (point) { return [Number(point[0]), Number(point[1])]; }), segmentTimes: route.segmentTimes.map(Number) });
+    });
     const nextRouteSignature = JSON.stringify(nextRoutes);
     const nextMarkerSignature = JSON.stringify(nextMarkers);
     const routesChanged = nextRouteSignature !== gameplayRouteSignature;
@@ -633,6 +790,7 @@
     gameplayRoutes = nextRoutes;
     gameplayMarkers = nextMarkers;
     gameplayRiders = nextRiders;
+    gameplayRiderRoutes = nextRiderRoutes;
     if (map && styleReady) {
       if (!ensureGameplayOverlays()) return false;
       if (routesChanged) setSourceDataIfChanged(GAME_ROUTES_SOURCE, gameplayRoutes, "routes");
@@ -650,8 +808,41 @@
   // Keep route GeoJSON out of the per-frame bridge payload so vehicle tracking
   // stays responsive without repeatedly serializing road geometry.
   function setRiderPositions(markers) {
-    gameplayRiders = riderMarkerMap(markers);
-    if (map) syncDynamicRiderMarkers();
+    const args = arguments;
+    const nextRiders = riderMarkerMap(markers);
+    const now = performance.now();
+    trackingDiagnostics.bridgeUpdates += 1;
+    nextRiders.forEach(function (rider, id) {
+      const previous = riderProgressSnapshots.get(id);
+      if (rider.routeActive) {
+        const current = { phase: rider.routePhase, progress: rider.routeProgress, receivedAt: now };
+        const prior = previous && previous.current;
+        const route = gameplayRiderRoutes.get(id);
+        riderProgressSnapshots.set(id, {
+          previous: prior,
+          current: current,
+          buffer: route && route.phase === rider.routePhase && window.IDMRiderTracking ? window.IDMRiderTracking.makeBuffer(prior, current) : null,
+        });
+      } else {
+        riderProgressSnapshots.delete(id);
+      }
+    });
+    riderProgressSnapshots.forEach(function (_, id) { if (!nextRiders.has(id)) riderProgressSnapshots.delete(id); });
+    gameplayRiders = nextRiders;
+    if (args.length > 1) {
+      const requestedFollowId = String(args[1] || "");
+      if (!requestedFollowId) {
+        followGestureCancelled = false;
+        followedRiderId = "";
+        lastFollowTime = 0;
+      } else if (!followGestureCancelled && requestedFollowId !== followedRiderId) {
+        followedRiderId = requestedFollowId;
+        followTarget = null;
+        lastFollowTime = 0;
+      }
+    }
+    if (map) syncDynamicRiderMarkers(true);
+    scheduleRiderFrame();
     return true;
   }
 
@@ -796,8 +987,10 @@
     const next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, current + Math.log2(Number(factor))));
     const options = { zoom: next, duration: Number.isFinite(Number(duration)) ? Math.max(0, Number(duration)) : 180, essential: true };
     if (Array.isArray(point) && point.length >= 2 && point.every(Number.isFinite)) options.around = map.unproject(point);
-    stopFollow();
-    map.easeTo(options);
+    if (followedRiderId || followTarget) {
+      map.jumpTo(options);
+      scheduleRiderFrame();
+    } else map.easeTo(options);
     return true;
   }
 
@@ -845,6 +1038,7 @@
         map.resize();
         if (map.isStyleLoaded()) ready = true;
         syncDynamicRiderMarkers();
+        scheduleRiderFrame();
       });
     }
     return true;
@@ -1110,41 +1304,38 @@
     return true;
   }
 
-  function followStep(timestamp) {
-    followFrame = 0;
-    if (!map || !followTarget) return;
-    const elapsed = lastFollowTime ? Math.min(0.1, (timestamp - lastFollowTime) / 1000) : 1 / 60;
-    lastFollowTime = timestamp;
-    const current = map.getCenter();
-    let longitudeDelta = followTarget[0] - current.lng;
-    longitudeDelta = ((longitudeDelta + 540) % 360) - 180;
-    const blend = 1 - Math.exp(-6.5 * Math.max(0.001, elapsed));
-    const next = [current.lng + longitudeDelta * blend, current.lat + (followTarget[1] - current.lat) * blend];
-    if (Math.abs(longitudeDelta) < 0.00001 && Math.abs(followTarget[1] - current.lat) < 0.00001) {
-      map.jumpTo({ center: followTarget });
-      return;
-    }
-    map.jumpTo({ center: next });
-    followFrame = window.requestAnimationFrame(followStep);
-  }
-
   function setFollowTarget(lon, lat) {
     const longitude = Number(lon);
     const latitude = Number(lat);
     if (!map || !validCoordinate(longitude, latitude)) return false;
+    followedRiderId = "";
+    followGestureCancelled = false;
     followTarget = [longitude, latitude];
-    if (!followFrame) {
-      lastFollowTime = 0;
-      followFrame = window.requestAnimationFrame(followStep);
-    }
+    lastFollowTime = 0;
+    scheduleRiderFrame();
+    return true;
+  }
+
+  function setFollowRider(id) {
+    const candidate = String(id || "");
+    if (!candidate || !gameplayRiders.has(candidate)) return false;
+    followTarget = null;
+    followGestureCancelled = false;
+    followedRiderId = candidate;
+    lastFollowTime = 0;
+    scheduleRiderFrame();
     return true;
   }
 
   function stopFollow() {
+    if (followedRiderId || followTarget) followGestureCancelled = true;
     followTarget = null;
+    followedRiderId = "";
     lastFollowTime = 0;
-    if (followFrame) window.cancelAnimationFrame(followFrame);
-    followFrame = 0;
+    if (followFrame && !riderInterpolationPending(performance.now())) {
+      window.cancelAnimationFrame(followFrame);
+      followFrame = 0;
+    }
   }
 
   window.IDMMap = {
@@ -1177,7 +1368,18 @@
     forwardPointerEvent: forwardPointerEvent,
     consumeTouchDoubleTap: function () { const pending = touchDoubleTapPending; touchDoubleTapPending = false; return pending; },
     setFollowTarget: setFollowTarget,
-    isFollowing: function () { return Boolean(followTarget); },
+    setFollowRider: setFollowRider,
+    isFollowing: function () { return Boolean(followTarget || followedRiderId); },
+    getCameraTrackingDiagnostics: function () {
+      const elapsed = lastFollowTime ? Math.max(0, (performance.now() - lastFollowTime) / 1000) : 0;
+      return Object.assign({}, trackingDiagnostics, {
+        followedRiderId: followedRiderId,
+        cameraUpdateFrequencyHz: trackingDiagnostics.lastFrameGapMs > 0 ? 1000 / trackingDiagnostics.lastFrameGapMs : 0,
+        currentZoom: map ? map.getZoom() : null,
+        maximumAllowedLagPx: window.IDMRiderTracking ? window.IDMRiderTracking.maxCameraLagPixels : 36,
+        frameElapsedSeconds: elapsed,
+      });
+    },
     stopFollow: stopFollow,
   };
 

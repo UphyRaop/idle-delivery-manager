@@ -125,6 +125,24 @@ func current_route_points() -> Array:
 	return []
 
 
+## Timing profile for the active road polyline. Exposed for rendering only;
+## simulation progress, ETA and save data continue to use the authoritative
+## route state above.
+func current_route_segment_times() -> Array:
+	if phase == PHASE_PICKUP:
+		return pickup_route.get("segment_times_seconds", []).duplicate()
+	if phase == PHASE_DROPOFF:
+		return dropoff_route.get("segment_times_seconds", []).duplicate()
+	return []
+
+
+func current_route_segment_duration() -> float:
+	var total := 0.0
+	for value in current_route_segment_times():
+		total += float(value)
+	return total
+
+
 func remaining_distance_km() -> float:
 	if phase == PHASE_PICKUP:
 		return maxf(0.0, float(pickup_route.get("distance_km", 0.0)) - distance_on_leg_km) + float(dropoff_route.get("distance_km", 0.0))
