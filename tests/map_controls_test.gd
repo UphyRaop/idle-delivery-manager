@@ -28,14 +28,16 @@ func _run() -> void:
 	game.call("_layout_ui")
 	controls.queue_sort()
 	await process_frame
-	var expected := ["ZoomIn", "ZoomOut", "Center", "FitRoute", "FollowRider", "Legend"]
-	_check(is_instance_valid(controls) and controls.get_child_count() == 6, "six independent floating map controls are present")
+	var expected := ["ZoomIn", "ZoomOut", "Center", "FitRoute", "FollowRider", "Legend", "CityWorld"]
+	_check(is_instance_valid(controls) and controls.get_child_count() == 7, "seven independent floating map controls are present")
 	_check(controls.get_parent() == game, "map controls are not inside a large grouped panel")
 	for index in range(mini(controls.get_child_count(), expected.size())):
 		var button := controls.get_child(index) as Button
-		var icon := button.get_node_or_null("MapControlIcon") as Control
+		var icon := button.find_child("MapControlIcon", true, false) as Control
 		_check(button.name == expected[index] and button.accessibility_name == str(button.get_meta("accessible_label", "")) and not button.accessibility_name.is_empty(), "%s has an accessible action label" % expected[index])
 		_check(button.text.is_empty() and is_instance_valid(icon) and icon.mouse_filter == Control.MOUSE_FILTER_IGNORE, "%s uses a non-blocking vector icon" % expected[index])
+		var visual := button.get_node_or_null("CompactVisual") as PanelContainer
+		_check(button.custom_minimum_size == Vector2(44, 44) and is_instance_valid(visual) and visual.custom_minimum_size == Vector2(28, 28) and icon.custom_minimum_size == Vector2(16, 16), "%s separates its 44px hit area from 28px visual and 16px icon" % expected[index])
 	var actual_layout: Dictionary = game.call("_map_control_layout_for", game.get("viewport_size"), game.get("safe_insets"), game.get("ui_layout_scale"))
 	_check(controls.columns == int(actual_layout["columns"]), "visible button container uses the computed responsive column count")
 	var actual_rects: Array[Rect2] = []
@@ -55,6 +57,7 @@ func _run() -> void:
 	]
 	for requested in viewports:
 		var landscape := requested.x > requested.y
+		var compact_landscape := landscape and requested.y < 500
 		var scale := clampf(844.0 / float(requested.y), 1.0, 2.2) if landscape and requested.x < 1024 else 1.0
 		var ui_viewport := Vector2(requested) * scale
 		var layout: Dictionary = game.call("_map_control_layout_for", ui_viewport, Vector4.ZERO, scale)
@@ -63,12 +66,12 @@ func _run() -> void:
 		var css_left := (ui_viewport.x + float(layout["left"])) / scale
 		var css_right := (ui_viewport.x + float(layout["right"])) / scale
 		var css_top := float(layout["top"]) / scale
-		_check(int(layout["columns"]) == (3 if landscape else 1), "control arrangement adapts at %dx%d" % [requested.x, requested.y])
-		_check(is_equal_approx(float(layout["button_size"]) / scale, 48.0), "48px touch target is preserved at %dx%d" % [requested.x, requested.y])
+		_check(int(layout["columns"]) == (3 if compact_landscape else 1), "control arrangement adapts at %dx%d" % [requested.x, requested.y])
+		_check(is_equal_approx(float(layout["button_size"]) / scale, 44.0), "44px touch target is preserved at %dx%d" % [requested.x, requested.y])
 		_check(css_right <= requested.x - 12.0 and css_left >= 0.0, "controls stay at the safe right-side map edge at %dx%d" % [requested.x, requested.y])
-		_check(is_equal_approx(css_width, 154.0 if landscape else 48.0), "control footprint fits at %dx%d" % [requested.x, requested.y])
+		_check(is_equal_approx(css_width, 132.0 if compact_landscape else 44.0), "control footprint fits at %dx%d" % [requested.x, requested.y])
 		_check(is_equal_approx(css_top, 116.0 if landscape else 142.0), "controls clear HUD and speed strip at %dx%d" % [requested.x, requested.y])
-		var nav_height := 60.0 if landscape else 68.0
+		var nav_height := 44.0
 		var sheet_height := 210.0 if landscape else 260.0
 		var sheet_top := float(requested.y) - nav_height - 8.0 - sheet_height
 		var sheet_left := float(requested.x) - 352.0 - 12.0 if landscape else 10.0
@@ -78,7 +81,7 @@ func _run() -> void:
 		_check(not controls_rect.intersects(sheet_rect), "controls avoid expanded booking sheet at %dx%d" % [requested.x, requested.y])
 		var legend_rect := Rect2(12, maxf(12.0, (float(requested.y) - 246.0) * 0.5), 252, 246)
 		_check(not controls_rect.intersects(legend_rect), "controls leave room for marker legend at %dx%d" % [requested.x, requested.y])
-		_check(css_top + css_height <= float(requested.y) - nav_height, "controls stay above bottom navigation at %dx%d" % [requested.x, requested.y])
+		_check(css_top + css_height <= float(requested.y) - nav_height - 8.0, "controls stay above bottom navigation at %dx%d" % [requested.x, requested.y])
 
 	var zoom := float(game.get("map_camera").zoom)
 	(controls.get_child(0) as Button).pressed.emit()
@@ -101,6 +104,12 @@ func _run() -> void:
 	var legend_layout := (game.get("map_legend_panel") as Control).get_global_rect()
 	var controls_layout := controls.get_global_rect()
 	_check(not legend_layout.intersects(controls_layout), "open map legend does not cover the map-control stack")
+	var city_world := controls.get_child(6) as Button
+	_check(city_world.accessibility_name == "Switch to World view", "City view exposes an accessible World toggle")
+	city_world.pressed.emit()
+	_check(bool(game.get("world_map")) and city_world.accessibility_name == "Return to City view", "seventh map control switches to World and updates its label")
+	city_world.pressed.emit()
+	_check(not bool(game.get("world_map")) and city_world.accessibility_name == "Switch to World view", "seventh map control returns to City view")
 	game.queue_free()
 	print("MAP CONTROLS RESULT: %d passed, %d failed" % [passed, failed])
 	quit(1 if failed else 0)

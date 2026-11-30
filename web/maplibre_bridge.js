@@ -137,11 +137,14 @@
         clickTolerance: 8,
         trackResize: true,
       });
-      const attributionControl = new window.maplibregl.AttributionControl({ compact: false });
+      const attributionControl = new window.maplibregl.AttributionControl({ compact: true });
       map.addControl(attributionControl, "top-left");
       attributionControlElement = root.querySelector(".maplibregl-ctrl-attrib");
       if (!attributionControlElement) throw new Error("MapLibre attribution control was not created.");
       attributionControlElement.id = "idm-map-attribution";
+      attributionControlElement.setAttribute("aria-label", "Map data attribution and licensing");
+      const attributionButton = attributionControlElement.querySelector("summary, .maplibregl-ctrl-attrib-button");
+      if (attributionButton) attributionButton.setAttribute("aria-label", "Show map data attribution");
       // Escape the basemap's z-index layer so the credit button is visible and
       // natively interactive above the full-screen Godot canvas.
       attributionControlElement.style.display = mapVisibilityRequested ? "block" : "none";

@@ -52,11 +52,11 @@ func _run() -> void:
 	for name in ["Map", "Operations", "Finance", "Settings"]:
 		var button := nav_buttons[name] as Button
 		var label := nav_labels[name] as Label
-		var content := button.get_child(0) as HBoxContainer
+		var content := button.get_child(0) as CenterContainer
 		var icon := content.get_child(0) as Control
 		_check(button.accessibility_name == name and button.tooltip_text == name, "%s icon keeps an accessible name" % name)
-		_check(not label.visible and content.get_child_count() == 2, "%s tab is icon-only" % name)
-		_check(button.custom_minimum_size.y >= 50.0 and icon.custom_minimum_size == Vector2(24, 24), "%s tab has a touch-sized button and readable icon" % name)
+		_check(not label.visible and content.get_child_count() == 1, "%s tab is icon-only" % name)
+		_check(button.custom_minimum_size.y >= 44.0 and icon.custom_minimum_size == Vector2(20, 20), "%s tab has a 44px touch target and 20px icon" % name)
 
 	var viewports: Array[Vector2i] = [
 		Vector2i(360, 800), Vector2i(375, 812), Vector2i(390, 844),
@@ -78,6 +78,9 @@ func _run() -> void:
 			var safe: Vector4 = game.get("safe_insets")
 			var sheet_rect := sheet.get_global_rect()
 			var nav_rect := nav.get_global_rect()
+			var nav_backplate := game.get("nav_backplate") as Control
+			var pixel_scale: Vector2 = game.get("css_to_ui")
+			_check(is_instance_valid(nav_backplate) and is_equal_approx(nav_backplate.get_global_rect().size.y / pixel_scale.y, 32.0), "navigation backplate stays 32px tall at %dx%d" % [requested.x, requested.y])
 			_check(not map_view.visible and not hud.visible and not speed.visible and not controls.visible and not bookings.visible, "%s hides the Map page and every map-specific overlay at %dx%d" % [name, requested.x, requested.y])
 			_check(sheet.visible and sheet_rect.position.y >= safe.y and sheet_rect.position.x >= safe.x and sheet_rect.end.x <= viewport.x - safe.z and sheet_rect.end.y <= nav_rect.position.y + 1.0, "%s content fills its safe page area above navigation at %dx%d" % [name, requested.x, requested.y])
 			_check(nav.visible and sheet_body.visible and sheet_body.horizontal_scroll_mode == ScrollContainer.SCROLL_MODE_DISABLED, "%s page keeps navigation and a non-horizontal content scroller at %dx%d" % [name, requested.x, requested.y])

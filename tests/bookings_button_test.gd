@@ -39,9 +39,11 @@ func _run() -> void:
 	var count := int(game.call("_waiting_count"))
 	_check(is_instance_valid(button) and button.name == "WaitingBookingsButton", "map provides a dedicated floating bookings button")
 	_check(is_instance_valid(button) and button.text == "Bookings (%d)" % count and button.accessibility_name.contains(str(count)), "button count and accessible label track real waiting bookings")
-	_check(is_instance_valid(button) and button.custom_minimum_size.is_equal_approx(Vector2(148, 48)), "floating booking action keeps a 148 by 48 touch target")
+	_check(is_instance_valid(button) and button.custom_minimum_size.is_equal_approx(Vector2(148, 44)), "floating booking action keeps a 148 by 44 hit target")
+	var booking_visual := button.get_node_or_null("CompactVisual") as PanelContainer
+	_check(is_instance_valid(booking_visual) and booking_visual.custom_minimum_size == Vector2(148, 26) and (button.find_child("BookingsVisualLabel", true, false) as Label).get_theme_font_size("font_size") == 11, "booking action renders at 26px with compact type")
 	_check(button.visible and is_instance_valid(page) and not page.visible, "button appears on collapsed Map while full-page list starts hidden")
-	_check(is_instance_valid(sheet) and sheet.visible and sheet.get_global_rect().size.x < 200.0, "collapsed map card retains only compact map subtabs")
+	_check(is_instance_valid(sheet) and not sheet.visible, "Map remains unobstructed until a booking or page is selected")
 	_check(is_instance_valid(nav) and nav.visible, "bottom navigation remains available on the Map page")
 
 	var cash_before := float(game.get("cash"))

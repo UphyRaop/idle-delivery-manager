@@ -21,40 +21,107 @@
   touch-action: none;
 }
 
-/* Always show linked provider credits as a small text strip. The native
-   compact disclosure expands into a large bordered card on mobile. */
+/* A dark band protects the actual iOS status area while the basemap remains
+   full-bleed behind the canvas. Godot owns interactive safe-area offsets. */
+#idm-safe-top-band {
+  position: fixed;
+  z-index: 2;
+  inset: 0 0 auto;
+  height: var(--idm-safe-top, env(safe-area-inset-top, 0px));
+  background: #081722;
+  pointer-events: none;
+}
+
+/* Compact native MapLibre attribution disclosure. The 44px target preserves
+   touch access while pseudo-elements keep the visible info tile at 24px. */
 #idm-map-attribution {
   position: fixed;
   z-index: 10000;
-  top: calc(146px + env(safe-area-inset-top, 0px));
-  left: calc(10px + env(safe-area-inset-left, 0px));
+  top: calc(120px + var(--idm-safe-top, env(safe-area-inset-top, 0px)));
+  left: calc(8px + var(--idm-safe-left, env(safe-area-inset-left, 0px)));
   box-sizing: border-box;
-  width: max-content;
-  max-width: min(272px, calc(100vw - 116px - env(safe-area-inset-left, 0px)));
-  max-height: 30px;
-  overflow: hidden;
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  overflow: visible;
   margin: 0;
   padding: 0;
   color: #e5edf2;
-  background: transparent;
+  background: rgba(7, 23, 34, .76);
   border: 0;
-  border-radius: 0;
-  box-shadow: none;
+  border-radius: 10px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .26);
   transform: none !important;
   font: 10px/1.35 system-ui, sans-serif;
   pointer-events: auto;
-  text-shadow: 0 1px 2px #07131b, 0 0 4px #07131b;
+  touch-action: manipulation;
+}
+
+#idm-map-attribution.maplibregl-compact:not(.maplibregl-compact-show) {
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0;
+  background: transparent;
+}
+
+#idm-map-attribution .maplibregl-ctrl-attrib-button {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  background-image: none;
+}
+
+#idm-map-attribution .maplibregl-ctrl-attrib-button::before {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: rgba(10, 34, 47, .96);
+  content: "";
+}
+
+#idm-map-attribution .maplibregl-ctrl-attrib-button::after {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  width: 24px;
+  height: 24px;
+  color: #40D4E5;
+  content: "i";
+  font: 700 14px/24px system-ui, sans-serif;
+  text-align: center;
+}
+
+#idm-map-attribution.maplibregl-compact-show {
+  width: min(280px, calc(100vw - 24px - var(--idm-safe-left, env(safe-area-inset-left, 0px)) - var(--idm-safe-right, env(safe-area-inset-right, 0px))));
+  height: auto;
+  min-height: 44px;
+  padding: 6px 44px 6px 9px;
+  border: 1px solid rgba(77, 112, 130, .7);
+  border-radius: 10px;
+  background: rgba(7, 23, 34, .96);
+  box-shadow: 0 5px 18px rgba(0, 0, 0, .35);
 }
 
 #idm-map-attribution .maplibregl-ctrl-attrib-inner {
   display: block;
   max-width: 100%;
   white-space: normal;
-  text-wrap: balance;
+  text-wrap: pretty;
+  color: #e5edf2;
 }
 
-#idm-map-attribution > summary {
-  display: none;
+#idm-map-attribution.maplibregl-compact-show .maplibregl-ctrl-attrib-inner {
+  display: block;
 }
 
 #idm-map-attribution a {
@@ -89,11 +156,4 @@
 #idm-map-attribution,
 #idm-map-attribution a {
   pointer-events: auto;
-}
-
-@media (orientation: landscape) {
-  #idm-map-attribution {
-    top: calc(146px + env(safe-area-inset-top, 0px));
-    left: calc(10px + env(safe-area-inset-left, 0px));
-  }
 }
