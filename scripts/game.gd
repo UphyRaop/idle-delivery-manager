@@ -1730,7 +1730,9 @@ func _sync_geographic_overlays() -> void:
 		var rider_id := int(rider.get("id", -1))
 		var active_sim: IDMRouteSimulation = route_simulations.get(rider_id)
 		if active_sim != null and active_sim.is_active():
-			signature_data.append(["rider-route", rider_id, active_sim.phase, int(rider.get("order_id", -1))])
+			# Include routed geometry so a legitimate reroute refreshes its GeoJSON
+			# without sending route data through the per-frame position bridge.
+			signature_data.append(["rider-route", rider_id, active_sim.phase, int(rider.get("order_id", -1)), active_sim.current_route_points().hash()])
 	var static_signature := JSON.stringify(signature_data)
 	var rider_features: Array[Dictionary] = []
 	for rider in riders:
@@ -1764,44 +1766,61 @@ func _sync_geographic_overlays() -> void:
 	var route_features: Array[Dictionary] = []
 	var rider_route_features: Array[Dictionary] = []
 	var marker_features: Array[Dictionary] = []
+	var selected_id := int(selected.get("id", -1)) if not selected.is_empty() else -1
+	var selected_sim: IDMRouteSimulation
+	if not selected.is_empty():
+		selected_sim = route_simulations.get(int(selected.get("rider", -1)))
 	for rider in riders:
 		var route_rider_id := int(rider.get("id", -1))
 		var route_sim: IDMRouteSimulation = route_simulations.get(route_rider_id)
 		if route_sim == null or not route_sim.is_active():
 			continue
+		var assigned_order := _find_order(int(rider.get("order_id", -1)))
+		var assigned_service := str(assigned_order.get("service_type", ""))
+		var partner_kind := _partner_map_marker_kind(true, assigned_service)
+		var assigned_order_id := int(assigned_order.get("id", -1))
+		var route_phase := "pickup" if route_sim.phase == IDMRouteSimulation.PHASE_PICKUP else "delivery"
 		var route_coordinates: Array = []
 		for point_value in route_sim.current_route_points():
 			var point_geo := geographic_service.uv_to_geo(Vector2(point_value))
 			route_coordinates.append([point_geo.x, point_geo.y])
 		var segment_times := route_sim.current_route_segment_times()
 		if route_coordinates.size() >= 2 and segment_times.size() == route_coordinates.size() - 1:
+			route_features.append({
+				"id": "rider-%d-%s" % [route_rider_id, route_phase],
+				"phase": route_phase,
+				"service": assigned_service,
+				"partnerKind": partner_kind,
+				"selected": assigned_order_id == selected_id,
+				"coordinates": route_coordinates,
+			})
 			rider_route_features.append({
 				"id": "rider-%d" % route_rider_id,
 				"phase": route_sim.phase,
 				"coordinates": route_coordinates,
-			"segmentTimes": segment_times,
+				"segmentTimes": segment_times,
 			})
-	var selected_sim: IDMRouteSimulation
-	if not selected.is_empty():
-		selected_sim = route_simulations.get(int(selected.get("rider", -1)))
 	if selected_sim != null and selected_sim.is_active():
-		for phase_info in [
-			{"id": "pickup", "route": selected_sim.pickup_route},
-			{"id": "delivery", "route": selected_sim.dropoff_route},
-		]:
-			var coordinates: Array = []
-			for point_value in phase_info["route"].get("points", []):
-				var geo := geographic_service.uv_to_geo(Vector2(point_value))
-				coordinates.append([geo.x, geo.y]) # GeoJSON is [longitude, latitude].
-			if coordinates.size() >= 2:
-				route_features.append({
-					"id": "booking-%d-%s" % [int(selected["id"]), str(phase_info["id"])],
-					"phase": str(phase_info["id"]),
-					"service": str(selected.get("service_type", "parcel_logistics")),
-					"selected": true,
-					"coordinates": coordinates,
-				})
-	var selected_id := int(selected.get("id", -1)) if not selected.is_empty() else -1
+		# Keep both legs visible for the selected booking, matching the existing
+		# selection behavior while all other deliveries show their active leg.
+		var selected_rider := _find_rider(int(selected.get("rider", -1)))
+		var selected_service := str(selected.get("service_type", ""))
+		var selected_partner_kind := _partner_map_marker_kind(true, selected_service)
+		var companion_phase := "delivery" if selected_sim.phase == IDMRouteSimulation.PHASE_PICKUP else "pickup"
+		var companion_route: Dictionary = selected_sim.dropoff_route if companion_phase == "delivery" else selected_sim.pickup_route
+		var companion_coordinates: Array = []
+		for point_value in companion_route.get("points", []):
+			var point_geo := geographic_service.uv_to_geo(Vector2(point_value))
+			companion_coordinates.append([point_geo.x, point_geo.y])
+		if companion_coordinates.size() >= 2:
+			route_features.append({
+				"id": "rider-%d-%s" % [int(selected_rider.get("id", -1)), companion_phase],
+				"phase": companion_phase,
+				"service": selected_service,
+				"partnerKind": selected_partner_kind,
+				"selected": true,
+				"coordinates": companion_coordinates,
+			})
 	for order in orders:
 		if str(order.get("status", "")) in ["Delivered", "Cancelled"]:
 			continue

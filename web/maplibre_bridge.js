@@ -386,6 +386,7 @@
       const id = String(route.id === undefined ? "" : route.id).trim();
       const phase = route.phase === "pickup" ? "pickup" : route.phase === "delivery" ? "delivery" : "";
       const service = String(route.service === undefined ? "" : route.service).trim();
+      const partnerKind = String(route.partnerKind === undefined ? "" : route.partnerKind).trim();
       const coordinates = cleanCoordinates(route.coordinates, 2);
       if (!id || ids.has(id) || !phase || !coordinates) return;
       ids.add(id);
@@ -396,11 +397,26 @@
           route_id: id,
           phase: phase,
           service: service,
-          route_color: window.IDMMapIcons ? window.IDMMapIcons.routeColorForService(service) : "#22C55E",
+          partner_kind: partnerKind,
+          // Partner marker color is the single source of truth. Service color
+          // is retained only for older callers that do not provide a partner.
+          route_color: window.IDMMapIcons
+            ? (partnerKind
+              ? (window.IDMMapIcons.colorForKind(partnerKind, service) || window.IDMMapIcons.routeColorForService(service))
+              : window.IDMMapIcons.routeColorForService(service))
+            : "#22C55E",
           selected: Boolean(route.selected),
         },
         geometry: { type: "LineString", coordinates: coordinates },
       });
+    });
+    // GeoJSON feature order determines which centerline is visible when two
+    // partners share road geometry. Keep that order stable and give the
+    // player's selected route the final draw position without shifting roads.
+    features.sort(function (left, right) {
+      const selectedOrder = Number(Boolean(left.properties.selected)) - Number(Boolean(right.properties.selected));
+      if (selectedOrder !== 0) return selectedOrder;
+      return left.properties.route_id.localeCompare(right.properties.route_id);
     });
     return { type: "FeatureCollection", features: features };
   }
@@ -715,7 +731,7 @@
         paint: {
           "line-color": "#07151f",
           "line-opacity": 0.88,
-          "line-width": ["interpolate", ["linear"], ["zoom"], 8, ["case", ["get", "selected"], 5.2, 4.2], 14, ["case", ["get", "selected"], 8, 6], 19, ["case", ["get", "selected"], 11, 8]],
+          "line-width": 5,
         },
       });
       addLayerBeforeLabels({
@@ -726,7 +742,7 @@
         paint: {
           "line-color": ["get", "route_color"],
           "line-opacity": 0.97,
-          "line-width": ["interpolate", ["linear"], ["zoom"], 8, ["case", ["get", "selected"], 3.2, 2.2], 14, ["case", ["get", "selected"], 5.2, 3.6], 19, ["case", ["get", "selected"], 7.2, 5]],
+          "line-width": 3,
         },
       });
       addLayerBeforeLabels({
