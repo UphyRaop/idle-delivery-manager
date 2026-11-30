@@ -45,6 +45,9 @@ jobs:
       - name: Verify top HUD compatibility across viewports
         run: godot --headless --path . --script tests/hud_compatibility_test.gd
 
+      - name: Verify CSS to Godot safe-area conversion
+        run: godot --headless --path . --script tests/safe_area_metrics_test.gd
+
       - name: Verify floating speed selector
         run: godot --headless --path . --script tests/speed_control_test.gd
 
@@ -65,6 +68,7 @@ jobs:
           node tests/map_attribution_test.js
           node tests/map_overlay_layers_test.js
           node tests/map_icon_registry_test.js
+          node tests/viewport_metrics_test.js
           godot --headless --path . --script tests/road_router_acceptance.gd
           godot --headless --path . --script tests/route_simulation_test.gd
           godot --headless --path . --script tests/map_camera_test.gd
@@ -83,6 +87,9 @@ jobs:
 
       - name: Verify iPhone visual viewport synchronization
         run: node tests/visual_viewport_sync_test.js build/web/index.html
+
+      - name: Verify build identity and Safari cache busting
+        run: python3 tests/build_identity_test.py build/web
 
       - name: Verify brand icons and web metadata
         run: python3 tests/branding_assets_test.py build/web

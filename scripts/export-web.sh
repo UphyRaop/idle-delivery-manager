@@ -22,7 +22,7 @@ if grep -Eq '^(SCRIPT ERROR:|ERROR:|Parse Error:|Failed to load script)' "$stagi
   exit 1
 fi
 
-for asset in index.html index.js index.wasm index.pck; do
+for asset in index.html index.js index.wasm index.pck index.audio.worklet.js index.audio.position.worklet.js; do
   test -s "$staging/$asset"
 done
 
@@ -34,7 +34,7 @@ cp assets/branding/idm-logo.svg assets/branding/idm-app-icon.svg "$staging/brand
 cp assets/branding/icons/* "$staging/brand/icons/"
 mkdir -p "$staging/vendor"
 cp web/vendor/maplibre-gl.js web/vendor/maplibre-gl.css web/vendor/MAPLIBRE-LICENSE.txt "$staging/vendor/"
-cp web/map_overlay_layers.js web/maplibre_bridge.js web/maplibre_bridge.css "$staging/"
+cp web/map_overlay_layers.js web/maplibre_bridge.js web/maplibre_bridge.css web/idm_viewport_metrics.js "$staging/"
 python3 - "$staging/index.html" <<'PY'
 from pathlib import Path
 import sys
@@ -173,6 +173,14 @@ html = html.replace(
     '<link rel="stylesheet" href="./vendor/maplibre-gl.css">\n'
     '<link rel="stylesheet" href="./maplibre_bridge.css">\n</head>'
 )
+diagnostics_css = '''
+<style id="idm-layout-diagnostics-style">
+#idm-layout-diagnostics { position:fixed; z-index:50000; right:calc(8px + var(--idm-safe-right, env(safe-area-inset-right,0px))); bottom:calc(52px + var(--idm-safe-bottom, env(safe-area-inset-bottom,0px))); max-width:min(380px,calc(100vw - 16px)); color:#eaf2f8; font:11px/1.35 ui-monospace,monospace; }
+#idm-layout-diagnostics summary { min-height:36px; display:flex; align-items:center; justify-content:center; padding:0 10px; border:1px solid #315061; border-radius:9px; background:rgba(7,23,34,.94); color:#40D4E5; cursor:pointer; list-style:none; }
+#idm-layout-diagnostics pre { max-height:44vh; overflow:auto; box-sizing:border-box; margin:6px 0 0; padding:10px; border:1px solid #315061; border-radius:9px; background:rgba(7,23,34,.97); white-space:pre-wrap; overflow-wrap:anywhere; }
+</style>
+'''
+html = html.replace('</head>', diagnostics_css + '\n</head>')
 html = html.replace(
     '<canvas id="canvas">',
     '<canvas id="canvas">',
@@ -180,6 +188,7 @@ html = html.replace(
 html = html.replace(
     '</canvas>',
     '</canvas>\n\t\t<div id="idm-map-root" aria-label="OpenStreetMap geographic basemap"></div>\n'
+    '\t\t<div id="idm-safe-top-band" aria-hidden="true"></div>\n'
     '\t\t<div id="idm-rotate-screen" hidden role="status" aria-live="polite">'
     '<section class="idm-rotate-card" aria-label="Rotate your device to portrait">'
     '<div class="idm-rotate-icon" aria-hidden="true">'
@@ -283,6 +292,7 @@ html = html.replace(
     '\t\t<script src="./vendor/maplibre-gl.js"></script>\n'
     '\t\t<script src="./map_overlay_layers.js"></script>\n'
     '\t\t<script src="./maplibre_bridge.js"></script>\n'
+    '\t\t<script src="./idm_viewport_metrics.js"></script>\n'
     '\t\t<script src="index.js"></script>',
 )
 loader_bootstrap = """\tconst statusNotice = document.getElementById('status-notice');
@@ -390,6 +400,42 @@ for token in required_loader_tokens:
 if 'idm-loader-company' in html:
     raise SystemExit('The loading footer must not add a publisher line above the creator credit.')
 html_path.write_text(html)
+PY
+build_sha="${GITHUB_SHA:-$(git rev-parse HEAD)}"
+python3 - "$staging/index.html" "$staging/idm_viewport_metrics.js" "$staging/build-info.json" "$staging/index.wasm" "$staging/index.pck" "$staging/index.audio.worklet.js" "$staging/index.audio.position.worklet.js" "$build_sha" <<'PY'
+from pathlib import Path
+import json
+import re
+import sys
+
+html_path, metrics_path, identity_path, wasm_path, pck_path, audio_worklet_path, audio_position_worklet_path = map(Path, sys.argv[1:8])
+sha = sys.argv[8]
+asset_base = "index-" + sha[:12]
+html = html_path.read_text()
+for asset in ["vendor/maplibre-gl.css", "maplibre_bridge.css"]:
+    html = html.replace(f'href="./{asset}"', f'href="./{asset}?v={sha}"')
+for asset in ["vendor/maplibre-gl.js", "map_overlay_layers.js", "maplibre_bridge.js", "idm_viewport_metrics.js"]:
+    html = html.replace(f'src="./{asset}"', f'src="./{asset}?v={sha}"')
+html = html.replace('src="index.js"', f'src="index.js?v={sha}"')
+config_match = re.search(r'const GODOT_CONFIG = (\{[^;]+\});', html)
+if not config_match:
+    raise SystemExit('Could not find the Godot Web configuration for versioned export assets.')
+config = json.loads(config_match.group(1))
+config["executable"] = asset_base
+sizes = config.get("fileSizes", {})
+if "index.wasm" not in sizes or "index.pck" not in sizes:
+    raise SystemExit('Godot Web export omitted expected executable asset sizes.')
+sizes[asset_base + ".wasm"] = sizes.pop("index.wasm")
+sizes[asset_base + ".pck"] = sizes.pop("index.pck")
+html = html[:config_match.start(1)] + json.dumps(config, separators=(",", ":")) + html[config_match.end(1):]
+html = html.replace('</head>', f'<meta name="idm-build-sha" content="{sha}"></head>')
+html_path.write_text(html)
+wasm_path.rename(wasm_path.with_name(asset_base + ".wasm"))
+pck_path.rename(pck_path.with_name(asset_base + ".pck"))
+audio_worklet_path.rename(audio_worklet_path.with_name(asset_base + ".audio.worklet.js"))
+audio_position_worklet_path.rename(audio_position_worklet_path.with_name(asset_base + ".audio.position.worklet.js"))
+metrics_path.write_text(metrics_path.read_text().replace('__IDM_BUILD_SHA__', sha))
+identity_path.write_text(json.dumps({"buildSha": sha, "project": "Idle Delivery Manager"}, indent=2) + "\n")
 PY
 grep -q 'viewport-fit=cover' "$staging/index.html"
 grep -q 'env(safe-area-inset-bottom' "$staging/index.html"

@@ -98,7 +98,19 @@ func _run() -> void:
 	orders = game.get("orders")
 	orders.append(third_order)
 	game.set("orders", orders)
+	# Keep manual partner selection deterministic even if starting-fleet size or
+	# another test's state changes. Add one valid available partner as an explicit
+	# alternate instead of assuming a random/new-game roster has multiple choices.
+	var available_partners: Array[Dictionary] = game.get("riders")
+	var alternate_partner: Dictionary = riders[0].duplicate(true)
+	alternate_partner["id"] = int(available_partners.back().get("id", 0)) + 1
+	alternate_partner["position"] = pickup
+	alternate_partner["status"] = "ready"
+	alternate_partner["order_id"] = -1
+	available_partners.append(alternate_partner)
+	game.set("riders", available_partners)
 	var map_candidates: Array[Dictionary] = game.call("_eligible_partner_candidates", third_order)
+	_check(map_candidates.size() > 1, "manual map dispatch has multiple eligible partners to choose from")
 	var manually_selected_id := int(map_candidates[-1].get("rider_id", -1)) if map_candidates.size() > 1 else -1
 	game.set("selected_dispatch_partner_id", manually_selected_id)
 	game.call("_dispatch", order_id + 2)

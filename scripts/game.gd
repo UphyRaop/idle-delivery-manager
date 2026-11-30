@@ -75,6 +75,8 @@ var road_network_available := false
 var legacy_map_mode := false
 var map_texture: Texture2D
 var pause_button: Button
+var pause_visual_label: Label
+var speed_visual_labels: Dictionary = {}
 var speed_buttons: Dictionary = {}
 var sheet: PanelContainer
 var sheet_content: VBoxContainer
@@ -84,9 +86,11 @@ var sheet_header_label: Label
 var map_controls: GridContainer
 var map_control_icons: Dictionary = {}
 var map_legend_button: Button
+var map_city_world_button: Button
 var map_legend_panel: PanelContainer
 var map_legend_open := false
 var bookings_button: Button
+var bookings_visual_label: Label
 var waiting_bookings_page: PanelContainer
 var waiting_bookings_page_margin: MarginContainer
 var waiting_bookings_page_list: VBoxContainer
@@ -97,7 +101,8 @@ var sheet_header_row: Control
 var sheet_subtabs: HBoxContainer
 var fit_route_button: Button
 var follow_rider_button: Button
-var bottom_nav: PanelContainer
+var bottom_nav: Control
+var nav_backplate: PanelContainer
 var nav_buttons: Dictionary = {}
 var nav_labels: Dictionary = {}
 var nav_icons: Dictionary = {}
@@ -120,8 +125,12 @@ var suppress_tap := false
 var zoom_label: Label
 var world_map := false
 var viewport_size := Vector2(390, 844)
-var safe_insets := Vector4(8, 8, 8, 16)
-var safe_insets_css := Vector4(8, 8, 8, 16)
+var safe_insets := Vector4.ZERO
+var safe_insets_css := Vector4.ZERO
+var canvas_css_size := Vector2(390, 844)
+var canvas_css_origin := Vector2.ZERO
+var css_to_ui := Vector2.ONE
+var browser_viewport_metrics: Dictionary = {}
 var ui_scale := 1.0
 var ui_layout_scale := 1.0
 var maplibre_initialized := false
@@ -153,6 +162,7 @@ func _ready() -> void:
 	_build_ui()
 	ThemeService.theme_changed.connect(_on_theme_changed)
 	get_viewport().size_changed.connect(_layout_ui)
+	browser_viewport_metrics = _query_browser_viewport_metrics()
 	safe_insets_css = _query_safe_insets()
 	safe_insets = safe_insets_css
 	_layout_ui()
@@ -686,7 +696,7 @@ func _build_ui() -> void:
 	sim_controls.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
 	var speed_panel_style := StyleBoxFlat.new()
 	speed_panel_style.bg_color = Color("#071722", 0.78)
-	speed_panel_style.set_corner_radius_all(14)
+	speed_panel_style.set_corner_radius_all(8)
 	speed_panel_style.content_margin_left = 5
 	speed_panel_style.content_margin_right = 5
 	speed_panel_style.content_margin_top = 0
@@ -699,6 +709,8 @@ func _build_ui() -> void:
 	pause_button = _button("Pause", _toggle_pause)
 	pause_button.custom_minimum_size = Vector2(ThemeService.control_width("pause"), ThemeService.control_height("compact"))
 	pause_button.tooltip_text = "Pause or resume the simulation"
+	var pause_visual := _create_compact_button_visual(pause_button, Vector2(52, ThemeService.map_ui_size("speed_strip")), "speed")
+	pause_visual_label = _compact_visual_label(pause_visual, "Pause")
 	sim_row.add_child(pause_button)
 	for multiplier in [1, 5, 10, 50, 100]:
 		var factor: int = multiplier
@@ -706,15 +718,17 @@ func _build_ui() -> void:
 		speed_button.custom_minimum_size = Vector2(ThemeService.control_width("speed"), ThemeService.control_height("compact"))
 		speed_button.add_theme_font_size_override("font_size", ThemeService.font_size("caption"))
 		speed_button.tooltip_text = "Set simulation speed to %d times" % factor
+		var speed_visual := _create_compact_button_visual(speed_button, Vector2(38, ThemeService.map_ui_size("speed_strip")), "speed")
+		speed_visual_labels[factor] = _compact_visual_label(speed_visual, str(factor) + "×")
 		speed_buttons[factor] = speed_button
 		sim_row.add_child(speed_button)
 
 	map_controls = GridContainer.new()
 	map_controls.columns = 1
-	map_controls.add_theme_constant_override("h_separation", 4)
-	map_controls.add_theme_constant_override("v_separation", 4)
+	map_controls.add_theme_constant_override("h_separation", 0)
+	map_controls.add_theme_constant_override("v_separation", 0)
 	add_child(map_controls)
-	map_controls.add_theme_constant_override("h_separation", 5)
+	map_controls.add_theme_constant_override("h_separation", 0)
 	map_control_icons.clear()
 	_add_map_control("ZoomIn", "zoom_in", "Zoom in", func(): _zoom_map(1.25))
 	_add_map_control("ZoomOut", "zoom_out", "Zoom out", func(): _zoom_map(0.8))
@@ -722,6 +736,7 @@ func _build_ui() -> void:
 	fit_route_button = _add_map_control("FitRoute", "fit", "Fit selected booking or active route", _fit_selected_booking)
 	follow_rider_button = _add_map_control("FollowRider", "follow", "Follow selected delivery partner", _follow_selected_rider)
 	map_legend_button = _add_map_control("Legend", "legend", "Show the map marker legend", _toggle_map_legend)
+	map_city_world_button = _add_map_control("CityWorld", "city_world", "Switch to World view", _toggle_world)
 	_build_map_legend()
 
 	sheet = PanelContainer.new()
@@ -771,15 +786,30 @@ func _build_ui() -> void:
 	status_label.add_theme_color_override("font_color", Color("#53d5ba"))
 	sheet_content.add_child(status_label)
 
-	bottom_nav = PanelContainer.new()
+	bottom_nav = Control.new()
 	bottom_nav.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
-	var nav_style := _panel_style("#0d1e2a", 0)
-	nav_style.content_margin_top = 4
-	nav_style.content_margin_bottom = 4
-	bottom_nav.add_theme_stylebox_override("panel", nav_style)
+	bottom_nav.name = "BottomNavigation"
 	add_child(bottom_nav)
+	nav_backplate = PanelContainer.new()
+	nav_backplate.name = "NavigationBackplate"
+	nav_backplate.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	nav_backplate.offset_top = (ThemeService.map_ui_size("touch_target") - ThemeService.map_ui_size("bottom_nav")) * 0.5
+	nav_backplate.offset_bottom = -nav_backplate.offset_top
+	nav_backplate.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var nav_backplate_style := StyleBoxFlat.new()
+	nav_backplate_style.bg_color = Color("#0d1e2a", 0.96)
+	nav_backplate_style.set_corner_radius_all(10)
+	nav_backplate_style.content_margin_left = 0
+	nav_backplate_style.content_margin_right = 0
+	nav_backplate_style.content_margin_top = 0
+	nav_backplate_style.content_margin_bottom = 0
+	nav_backplate.add_theme_stylebox_override("panel", nav_backplate_style)
+	bottom_nav.add_child(nav_backplate)
 	var nav_row := HBoxContainer.new()
-	nav_row.add_theme_constant_override("separation", 5)
+	nav_row.name = "NavigationTouchRow"
+	nav_row.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	nav_row.add_theme_constant_override("separation", 0)
+	nav_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	bottom_nav.add_child(nav_row)
 	for name in ["Map", "Operations", "Finance", "Settings"]:
 		var internal_tab: String = name
@@ -787,25 +817,20 @@ func _build_ui() -> void:
 		button.tooltip_text = name
 		button.accessibility_name = name
 		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		button.custom_minimum_size = Vector2(0, ThemeService.control_height("standard"))
-		var nav_content := HBoxContainer.new()
+		button.custom_minimum_size = Vector2(0, ThemeService.map_ui_size("touch_target"))
+		button.flat = true
+		var nav_content := CenterContainer.new()
 		nav_content.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-		nav_content.alignment = BoxContainer.ALIGNMENT_CENTER
-		nav_content.add_theme_constant_override("separation", 0)
 		nav_content.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		button.add_child(nav_content)
 		var icon := Control.new()
-		icon.custom_minimum_size = Vector2(24, 24)
+		icon.custom_minimum_size = Vector2(ThemeService.map_ui_size("nav_icon"), ThemeService.map_ui_size("nav_icon"))
 		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		icon.draw.connect(func(): _draw_nav_icon(icon, internal_tab, button))
 		nav_content.add_child(icon)
 		var nav_label := Label.new()
-		nav_label.text = "Ops" if internal_tab == "Operations" else internal_tab
-		nav_label.add_theme_font_size_override("font_size", ThemeService.font_size("caption"))
-		nav_label.add_theme_color_override("font_color", ThemeService.color("button_text"))
-		nav_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		nav_label.text = internal_tab
 		nav_label.visible = false
-		nav_content.add_child(nav_label)
 		nav_buttons[internal_tab] = button
 		nav_labels[internal_tab] = nav_label
 		nav_icons[internal_tab] = icon
@@ -815,8 +840,27 @@ func _build_ui() -> void:
 	bookings_button.name = "WaitingBookingsButton"
 	bookings_button.accessibility_name = "Open waiting bookings"
 	bookings_button.tooltip_text = "Open the waiting bookings list"
-	bookings_button.custom_minimum_size = Vector2(148, 48)
+	bookings_button.custom_minimum_size = Vector2(148, ThemeService.map_ui_size("touch_target"))
 	_set_button_variant(bookings_button, "action")
+	var booking_visual := _create_compact_button_visual(bookings_button, Vector2(148, ThemeService.map_ui_size("booking_action")), "action")
+	var booking_row := HBoxContainer.new()
+	booking_row.name = "BookingsVisualRow"
+	booking_row.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	booking_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	booking_row.add_theme_constant_override("separation", 5)
+	booking_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	booking_visual.add_child(booking_row)
+	var booking_icon := Control.new()
+	booking_icon.custom_minimum_size = Vector2(ThemeService.map_ui_size("attribution_icon"), ThemeService.map_ui_size("attribution_icon"))
+	booking_icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	booking_icon.draw.connect(func(): _draw_map_control_icon(booking_icon, "bookings"))
+	booking_row.add_child(booking_icon)
+	bookings_visual_label = Label.new()
+	bookings_visual_label.name = "BookingsVisualLabel"
+	bookings_visual_label.add_theme_font_size_override("font_size", 11)
+	bookings_visual_label.add_theme_color_override("font_color", Color("#04252d"))
+	bookings_visual_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	booking_row.add_child(bookings_visual_label)
 	add_child(bookings_button)
 	_build_waiting_bookings_page()
 
@@ -999,25 +1043,90 @@ func _add_map_control(control_name: String, icon_name: String, accessible_label:
 	button.accessibility_name = accessible_label
 	button.set_meta("accessible_label", accessible_label)
 	button.set_meta("icon_name", icon_name)
-	button.custom_minimum_size = Vector2(48, 48)
-	button.add_theme_constant_override("icon_max_width", 24)
+	button.custom_minimum_size = Vector2.ONE * ThemeService.map_ui_size("touch_target")
 	_set_button_variant(button, "quiet")
+	var visual := _create_compact_button_visual(button, Vector2.ONE * ThemeService.map_ui_size("map_control"), "map")
 	var icon := Control.new()
 	icon.name = "MapControlIcon"
+	icon.custom_minimum_size = Vector2.ONE * ThemeService.map_ui_size("map_icon")
 	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	icon.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	icon.draw.connect(func(): _draw_map_control_icon(icon, icon_name))
-	button.add_child(icon)
+	var icon_center := CenterContainer.new()
+	icon_center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	icon_center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	visual.add_child(icon_center)
+	icon_center.add_child(icon)
 	map_controls.add_child(button)
 	map_control_icons[icon_name] = icon
 	return button
 
+func _resize_compact_visual(button: Button, visual_size: Vector2) -> void:
+	var visual := button.get_node_or_null("CompactVisual") as PanelContainer
+	if not is_instance_valid(visual):
+		return
+	visual.custom_minimum_size = visual_size
+	visual.offset_left = -visual_size.x * 0.5
+	visual.offset_top = -visual_size.y * 0.5
+	visual.offset_right = visual_size.x * 0.5
+	visual.offset_bottom = visual_size.y * 0.5
+
+func _create_compact_button_visual(button: Button, visual_size: Vector2, variant: String) -> PanelContainer:
+	button.flat = true
+	button.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	button.add_theme_stylebox_override("hover", StyleBoxEmpty.new())
+	button.add_theme_stylebox_override("pressed", StyleBoxEmpty.new())
+	button.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	button.add_theme_stylebox_override("disabled", StyleBoxEmpty.new())
+	var visual := PanelContainer.new()
+	visual.name = "CompactVisual"
+	visual.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	visual.custom_minimum_size = visual_size
+	visual.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+	visual.offset_left = -visual_size.x * 0.5
+	visual.offset_top = -visual_size.y * 0.5
+	visual.offset_right = visual_size.x * 0.5
+	visual.offset_bottom = visual_size.y * 0.5
+	button.add_child(visual)
+	_set_compact_visual_variant(visual, variant)
+	return visual
+
+func _compact_visual_label(visual: PanelContainer, text_value: String) -> Label:
+	var label := Label.new()
+	label.name = "CompactVisualLabel"
+	label.text = text_value
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	label.add_theme_font_size_override("font_size", 11)
+	label.add_theme_color_override("font_color", ThemeService.color("button_text"))
+	visual.add_child(label)
+	return label
+
+func _set_compact_visual_variant(visual: PanelContainer, variant: String) -> void:
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color("#102633", 0.82)
+	if variant in ["action", "speed_selected"]:
+		style.bg_color = Color("#40D4E5")
+	elif variant == "speed":
+		style.bg_color = Color("#122a37", 0.76)
+	style.set_corner_radius_all(6 if variant == "map" else 7)
+	style.content_margin_left = 2
+	style.content_margin_right = 2
+	style.content_margin_top = 0
+	style.content_margin_bottom = 0
+	visual.add_theme_stylebox_override("panel", style)
+
 func _map_control_layout_for(size: Vector2, insets: Vector4, layout_scale: float) -> Dictionary:
 	var landscape := size.x > size.y
-	var columns := 3 if landscape else 1
-	var rows := 2 if landscape else 6
-	var side := 48.0 * layout_scale
-	var gap := 5.0 * layout_scale
+	# Keep the approved vertical stack whenever there is room for it. A compact
+	# 3×3 fallback is only used below 500 CSS px high; phone landscape is covered
+	# by the portrait-orientation screen, but this avoids a clipped test/layout.
+	var compact_landscape := landscape and size.y / maxf(layout_scale, 0.001) < 500.0
+	var columns := 3 if compact_landscape else 1
+	var rows := 3 if compact_landscape else 7
+	var side := float(ThemeService.map_ui_size("touch_target")) * layout_scale
+	var gap := 0.0
 	var width := float(columns) * side + float(columns - 1) * gap
 	var height := float(rows) * side + float(rows - 1) * gap
 	var top := 116.0 if landscape else 142.0
@@ -1036,6 +1145,7 @@ func _map_control_layout_for(size: Vector2, insets: Vector4, layout_scale: float
 		"height": height,
 		"button_size": side,
 		"gap": gap,
+		"visible_button_size": float(ThemeService.map_ui_size("map_control")) * layout_scale,
 	}
 
 func _draw_map_control_icon(icon: Control, icon_name: String) -> void:
@@ -1081,6 +1191,21 @@ func _draw_map_control_icon(icon: Control, icon_name: String) -> void:
 				var y := center.y + (float(row) - 1.0) * side * 0.24
 				icon.draw_circle(Vector2(center.x - side * 0.23, y), side * 0.055, color)
 				line.call(Vector2(center.x - side * 0.08, y), Vector2(center.x + side * 0.36, y))
+		"city_world":
+			if world_map:
+				icon.draw_rect(Rect2(center.x - side * 0.32, center.y - side * 0.34, side * 0.64, side * 0.68), color, false, stroke, true)
+				line.call(center + Vector2(-side * 0.32, -side * 0.06), center + Vector2(side * 0.32, -side * 0.06))
+				line.call(center + Vector2(-side * 0.1, -side * 0.34), center + Vector2(-side * 0.1, side * 0.34))
+				line.call(center + Vector2(side * 0.12, -side * 0.34), center + Vector2(side * 0.12, side * 0.34))
+			else:
+				icon.draw_arc(center, side * 0.34, 0.0, TAU, 28, color, stroke, true)
+				icon.draw_arc(center, side * 0.34, deg_to_rad(65.0), deg_to_rad(115.0), 14, color, stroke, true)
+				icon.draw_arc(center, side * 0.34, deg_to_rad(245.0), deg_to_rad(295.0), 14, color, stroke, true)
+				line.call(center + Vector2(-side * 0.34, 0), center + Vector2(side * 0.34, 0))
+		"bookings":
+			icon.draw_rect(Rect2(center.x - side * 0.32, center.y - side * 0.36, side * 0.64, side * 0.72), color, false, stroke, true)
+			line.call(center + Vector2(-side * 0.18, -side * 0.12), center + Vector2(side * 0.18, -side * 0.12))
+			line.call(center + Vector2(-side * 0.18, side * 0.08), center + Vector2(side * 0.18, side * 0.08))
 
 func _build_map_legend() -> void:
 	map_legend_panel = PanelContainer.new()
@@ -1194,9 +1319,22 @@ func _layout_ui() -> void:
 	elif is_desktop:
 		ui_layout_scale = 1.0
 		ui_scale = 1.0
-	var css_to_ui_x := viewport_size.x / window_size.x if window_size.x > 0.0 else 1.0
-	var css_to_ui_y := viewport_size.y / window_size.y if window_size.y > 0.0 else 1.0
-	safe_insets = Vector4(safe_insets_css.x * css_to_ui_x, safe_insets_css.y * css_to_ui_y, safe_insets_css.z * css_to_ui_x, safe_insets_css.w * css_to_ui_y)
+	browser_viewport_metrics = _query_browser_viewport_metrics()
+	if not browser_viewport_metrics.is_empty():
+		var browser_safe: Dictionary = browser_viewport_metrics.get("safeAreaCss", {})
+		safe_insets_css = Vector4(float(browser_safe.get("left", 0.0)), float(browser_safe.get("top", 0.0)), float(browser_safe.get("right", 0.0)), float(browser_safe.get("bottom", 0.0)))
+	var canvas_rect: Dictionary = browser_viewport_metrics.get("canvasRect", {})
+	var measured_canvas_size := Vector2(float(canvas_rect.get("width", 0.0)), float(canvas_rect.get("height", 0.0)))
+	if measured_canvas_size.x > 0.0 and measured_canvas_size.y > 0.0:
+		canvas_css_size = measured_canvas_size
+		canvas_css_origin = Vector2(float(canvas_rect.get("x", 0.0)), float(canvas_rect.get("y", 0.0)))
+	else:
+		canvas_css_size = viewport_size
+		canvas_css_origin = Vector2.ZERO
+	var css_to_ui_x := viewport_size.x / canvas_css_size.x if canvas_css_size.x > 0.0 else 1.0
+	var css_to_ui_y := viewport_size.y / canvas_css_size.y if canvas_css_size.y > 0.0 else 1.0
+	css_to_ui = Vector2(css_to_ui_x, css_to_ui_y)
+	safe_insets = _safe_insets_to_godot(safe_insets_css, viewport_size, canvas_css_size)
 	if is_instance_valid(save_overlay) and save_overlay.name == "ManualSaveOverlay":
 		var modal_center := save_overlay.get_child(0) as CenterContainer if save_overlay.get_child_count() > 0 else null
 		if is_instance_valid(modal_center):
@@ -1212,7 +1350,7 @@ func _layout_ui() -> void:
 			slot_scroll.custom_minimum_size.x = maxf(0.0, modal_card.custom_minimum_size.x - 40.0) if is_instance_valid(modal_card) else 0.0
 			slot_scroll.custom_minimum_size.y = minf(270.0, maxf(180.0, viewport_size.y - safe_insets.y - safe_insets.w - 360.0))
 	for speed_button in speed_buttons.values():
-		speed_button.add_theme_font_size_override("font_size", int(round(12.0 * ui_scale)))
+		speed_button.add_theme_font_size_override("font_size", maxi(1, int(round(11.0 * css_to_ui.y))))
 	if is_instance_valid(follow_rider_button):
 		follow_rider_button.tooltip_text = "Exit rider follow mode" if map_camera.follow_enabled else "Follow selected delivery partner"
 		follow_rider_button.accessibility_name = follow_rider_button.tooltip_text
@@ -1231,18 +1369,29 @@ func _layout_ui() -> void:
 	available_label.add_theme_font_size_override("font_size", int(round(ThemeService.font_size("caption") * ui_scale)))
 	status_label.add_theme_font_size_override("font_size", int(round(13.0 * ui_scale)))
 	pause_button.add_theme_font_size_override("font_size", int(round(11.0 * ui_scale)))
+	if is_instance_valid(pause_visual_label): pause_visual_label.add_theme_font_size_override("font_size", maxi(1, int(round(11.0 * css_to_ui.y))))
 	_update_sim_controls()
 	var sim_row := sim_controls.get_child(0) as HBoxContainer
 	if sim_row != null:
-		sim_row.add_theme_constant_override("separation", int(round(2.0 * ui_layout_scale)))
-	var nav_row := bottom_nav.get_child(0) as HBoxContainer
+		sim_row.add_theme_constant_override("separation", int(round(2.0 * css_to_ui.x)))
+	var speed_style := sim_controls.get_theme_stylebox("panel").duplicate() as StyleBoxFlat
+	speed_style.content_margin_left = 5.0 * css_to_ui.x
+	speed_style.content_margin_right = 5.0 * css_to_ui.x
+	sim_controls.add_theme_stylebox_override("panel", speed_style)
+	var nav_row := bottom_nav.get_node_or_null("NavigationTouchRow") as HBoxContainer
 	if nav_row != null:
-		nav_row.add_theme_constant_override("separation", int(round(5.0 * ui_layout_scale)))
+		nav_row.add_theme_constant_override("separation", 0)
+	if is_instance_valid(map_city_world_button):
+		map_city_world_button.accessibility_name = "Return to City view" if world_map else "Switch to World view"
+		map_city_world_button.tooltip_text = map_city_world_button.accessibility_name
+		map_city_world_button.set_meta("accessible_label", map_city_world_button.accessibility_name)
+		var city_world_icon := map_control_icons.get("city_world") as Control
+		if is_instance_valid(city_world_icon): city_world_icon.queue_redraw()
 	var selected := _find_order(selected_order)
 	var order_detail_open: bool = selected_tab == "Map" and not selected.is_empty() and (selected["status"] == "Waiting" or str(selected["status"]).begins_with("On route"))
 	var map_collapsed := selected_tab == "Map" and not sheet_expanded
 	var full_page_tab := game_session_started and selected_tab != "Map" and not waiting_bookings_page_open and not main_menu_active
-	var nav_height: int = 60
+	var nav_height := float(ThemeService.map_ui_size("touch_target")) * css_to_ui.y
 	var sheet_height: int = 260 if sheet_expanded else 104
 	if is_landscape:
 		sheet_height = 210 if sheet_expanded else 100
@@ -1268,20 +1417,24 @@ func _layout_ui() -> void:
 	hud.offset_right = -safe_right - 12 * ui_layout_scale
 	hud.offset_bottom = safe_top + 64 * ui_layout_scale
 	sim_controls.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
-	sim_controls.offset_left = safe_left + 12 * ui_layout_scale
+	sim_controls.offset_left = safe_left + 12 * css_to_ui.x
 	sim_controls.offset_top = safe_top + 64 * ui_layout_scale
-	var sim_available_width := maxf(0.0, viewport_size.x - safe_left - safe_right - 24.0 * ui_layout_scale)
-	var sim_width := minf(344.0 * ui_layout_scale, sim_available_width)
+	var sim_available_width := maxf(0.0, viewport_size.x - safe_left - safe_right - 24.0 * css_to_ui.x)
+	var sim_width := minf(344.0 * css_to_ui.x, sim_available_width)
 	sim_controls.offset_right = sim_controls.offset_left + sim_width
-	sim_controls.offset_bottom = safe_top + 108 * ui_layout_scale
-	var segment_width := floorf(maxf(38.0 * ui_layout_scale, (sim_width - 20.0 * ui_layout_scale) / 6.0))
-	pause_button.custom_minimum_size = Vector2(segment_width, 44.0 * ui_layout_scale)
+	sim_controls.offset_bottom = sim_controls.offset_top + ThemeService.map_ui_size("touch_target") * css_to_ui.y
+	var segment_width := floorf(maxf(30.0 * css_to_ui.x, (sim_width - 20.0 * css_to_ui.x) / 6.0))
+	pause_button.custom_minimum_size = Vector2(segment_width, ThemeService.map_ui_size("touch_target") * css_to_ui.y)
+	_resize_compact_visual(pause_button, Vector2(maxf(24.0 * css_to_ui.x, segment_width - 6.0 * css_to_ui.x), ThemeService.map_ui_size("speed_strip") * css_to_ui.y))
 	for speed_button in speed_buttons.values():
-		speed_button.custom_minimum_size = Vector2(segment_width, 44.0 * ui_layout_scale)
+		speed_button.custom_minimum_size = Vector2(segment_width, ThemeService.map_ui_size("touch_target") * css_to_ui.y)
+		speed_button.add_theme_font_size_override("font_size", maxi(1, int(round(11.0 * css_to_ui.y))))
+		_resize_compact_visual(speed_button, Vector2(maxf(24.0 * css_to_ui.x, segment_width - 6.0 * css_to_ui.x), ThemeService.map_ui_size("speed_strip") * css_to_ui.y))
 
-	# Put the six individual controls against the right map edge. Landscape
-	# uses two rows so they fit above the bottom sheet without obscuring it.
-	var control_layout := _map_control_layout_for(viewport_size, safe_insets, ui_layout_scale)
+	# Keep the seven actions in a vertical stack except on very short landscape
+	# viewports, where a compact grid avoids clipping under the rotate prompt.
+	var control_scale := css_to_ui.x
+	var control_layout := _map_control_layout_for(viewport_size, safe_insets, control_scale)
 	map_controls.columns = int(control_layout["columns"])
 	map_controls.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
 	map_controls.offset_left = float(control_layout["left"])
@@ -1289,31 +1442,47 @@ func _layout_ui() -> void:
 	map_controls.offset_top = float(control_layout["top"])
 	map_controls.offset_bottom = float(control_layout["bottom"])
 	for map_control in map_controls.get_children():
-		(map_control as Button).custom_minimum_size = Vector2.ONE * float(control_layout["button_size"])
+		var map_button := map_control as Button
+		map_button.custom_minimum_size = Vector2.ONE * float(control_layout["button_size"])
+		var map_icon := map_button.find_child("MapControlIcon", true, false) as Control
+		if is_instance_valid(map_icon): map_icon.custom_minimum_size = Vector2.ONE * ThemeService.map_ui_size("map_icon") * control_scale
 	map_controls.queue_sort()
 	_layout_map_legend()
 	_update_map_legend_visibility()
 
 	bottom_nav.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 	if is_desktop:
-		var nav_width := 296.0 * ui_layout_scale
-		bottom_nav.offset_left = maxf(safe_left + 12 * ui_layout_scale, (viewport_size.x - nav_width) * 0.5)
-		bottom_nav.offset_right = -maxf(safe_right + 12 * ui_layout_scale, (viewport_size.x - nav_width) * 0.5)
+		var nav_width := 296.0 * css_to_ui.x
+		bottom_nav.offset_left = maxf(safe_left + 12 * css_to_ui.x, (viewport_size.x - nav_width) * 0.5)
+		bottom_nav.offset_right = -maxf(safe_right + 12 * css_to_ui.x, (viewport_size.x - nav_width) * 0.5)
 	else:
-		bottom_nav.offset_left = safe_left + 8 * ui_layout_scale
-		bottom_nav.offset_right = -safe_right - 8 * ui_layout_scale
-	bottom_nav.offset_top = -safe_bottom - nav_height * ui_layout_scale
+		bottom_nav.offset_left = safe_left + 8 * css_to_ui.x
+		bottom_nav.offset_right = -safe_right - 8 * css_to_ui.x
+	bottom_nav.offset_top = -safe_bottom - nav_height
 	bottom_nav.offset_bottom = -safe_bottom
+	nav_backplate.offset_top = (ThemeService.map_ui_size("touch_target") - ThemeService.map_ui_size("bottom_nav")) * 0.5 * css_to_ui.y
+	nav_backplate.offset_bottom = -nav_backplate.offset_top
+	var nav_backplate_style := nav_backplate.get_theme_stylebox("panel").duplicate() as StyleBoxFlat
+	nav_backplate_style.set_corner_radius_all(int(round(10.0 * minf(css_to_ui.x, css_to_ui.y))))
+	nav_backplate.add_theme_stylebox_override("panel", nav_backplate_style)
 	for nav_button in nav_buttons.values():
-		nav_button.custom_minimum_size.y = maxf(float(ThemeService.control_height("compact")), 50.0 * ui_layout_scale)
+		nav_button.custom_minimum_size.y = ThemeService.map_ui_size("touch_target") * css_to_ui.y
+		var nav_icon := nav_icons.get(str(nav_button.tooltip_text)) as Control
+		if is_instance_valid(nav_icon): nav_icon.custom_minimum_size = Vector2.ONE * ThemeService.map_ui_size("nav_icon") * css_to_ui.y
+	bottom_nav.custom_minimum_size.y = nav_height
+	var booking_row_node := bookings_button.find_child("BookingsVisualRow", true, false) as HBoxContainer
+	if is_instance_valid(booking_row_node):
+		booking_row_node.add_theme_constant_override("separation", int(round(5.0 * css_to_ui.x)))
 
 	bookings_button.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT)
-	bookings_button.offset_left = (safe_left + 12.0) * ui_layout_scale
-	bookings_button.offset_right = (safe_left + 160.0) * ui_layout_scale
-	bookings_button.offset_top = -(safe_bottom + (nav_height + 8 + 48) * ui_layout_scale)
-	bookings_button.offset_bottom = -(safe_bottom + (nav_height + 8) * ui_layout_scale)
-	bookings_button.custom_minimum_size = Vector2(148, 48) * ui_layout_scale
-	bookings_button.add_theme_font_size_override("font_size", int(round(12.0 * ui_scale)))
+	bookings_button.offset_left = safe_left + 12.0 * css_to_ui.x
+	bookings_button.offset_right = safe_left + 160.0 * css_to_ui.x
+	bookings_button.offset_top = -(safe_bottom + nav_height + (8 + ThemeService.map_ui_size("touch_target")) * css_to_ui.y)
+	bookings_button.offset_bottom = -(safe_bottom + nav_height + 8.0 * css_to_ui.y)
+	bookings_button.custom_minimum_size = Vector2(148.0 * css_to_ui.x, ThemeService.map_ui_size("touch_target") * css_to_ui.y)
+	_resize_compact_visual(bookings_button, Vector2(148.0 * css_to_ui.x, ThemeService.map_ui_size("booking_action") * css_to_ui.y))
+	bookings_button.add_theme_font_size_override("font_size", maxi(1, int(round(11.0 * css_to_ui.y))))
+	if is_instance_valid(bookings_visual_label): bookings_visual_label.add_theme_font_size_override("font_size", maxi(1, int(round(11.0 * css_to_ui.y))))
 	bookings_button.visible = game_session_started and selected_tab == "Map" and not main_menu_active and not waiting_bookings_page_open and not sheet_expanded
 	if full_page_tab:
 		sheet.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -1365,9 +1534,9 @@ func _layout_ui() -> void:
 	if is_instance_valid(order_list):
 		order_list.add_theme_constant_override("separation", 3 if sheet_expanded else 0)
 		if is_instance_valid(sheet_subtabs):
-			# Keep the dispatch action above the bottom navigation on short screens.
-			# City/World navigation remains available again when the order card closes.
-			sheet_subtabs.visible = (sheet_expanded and not order_detail_open) or map_collapsed
+			# Map scale is now a dedicated floating control; only secondary pages
+			# expose subnavigation inside the content sheet.
+			sheet_subtabs.visible = selected_tab != "Map" and (sheet_expanded or map_collapsed)
 			for subtab in sheet_subtabs.get_children():
 				subtab.custom_minimum_size.y = (40 if is_landscape and sheet_expanded else 46) * ui_layout_scale
 		sheet_body.visible = not map_collapsed and (sheet_expanded or selected_tab == "Map")
@@ -1400,7 +1569,7 @@ func _layout_ui() -> void:
 		sim_controls.visible = map_page_active
 		map_controls.visible = map_page_active
 		bookings_button.visible = map_page_active and not sheet_expanded
-		sheet.visible = game_session_started and (full_page_tab or selected_tab == "Map" and (sheet_expanded or map_collapsed))
+		sheet.visible = game_session_started and (full_page_tab or selected_tab == "Map" and sheet_expanded)
 		_set_map_dom_visible(map_page_active)
 	for tab in nav_buttons:
 		var nav_button: Button = nav_buttons[tab]
@@ -1408,6 +1577,7 @@ func _layout_ui() -> void:
 		_set_button_variant(nav_button, "selected" if selected_button else "nav")
 	map_view.queue_redraw()
 	_sync_map_input_blockers()
+	_publish_layout_diagnostics()
 	# Keep the persistent navigation above a tall or expanded sheet. The sheet
 	# is deliberately allowed to grow for readable booking details, but must not
 	# make the four primary destinations visually or physically inaccessible.
@@ -1430,15 +1600,26 @@ func _read_safe_insets() -> Vector4:
 	return safe_insets
 
 func _query_safe_insets() -> Vector4:
-	var insets := Vector4(8, 8, 8, 16)
-	if Engine.has_singleton("JavaScriptBridge"):
-		var bridge: Object = Engine.get_singleton("JavaScriptBridge")
-		if bridge != null:
-			insets.x = maxf(insets.x, _safe_value(bridge, "left"))
-			insets.y = maxf(insets.y, _safe_value(bridge, "top"))
-			insets.z = maxf(insets.z, _safe_value(bridge, "right"))
-			insets.w = maxf(insets.w, _safe_value(bridge, "bottom"))
-	return insets
+	var metrics := _query_browser_viewport_metrics()
+	var safe: Dictionary = metrics.get("safeAreaCss", {})
+	return Vector4(float(safe.get("left", 0.0)), float(safe.get("top", 0.0)), float(safe.get("right", 0.0)), float(safe.get("bottom", 0.0)))
+
+func _query_browser_viewport_metrics() -> Dictionary:
+	if not Engine.has_singleton("JavaScriptBridge"):
+		return {}
+	var bridge: Object = Engine.get_singleton("JavaScriptBridge")
+	if bridge == null:
+		return {}
+	var raw: Variant = bridge.call("eval", "JSON.stringify(window.IDMViewportMetrics ? window.IDMViewportMetrics() : {})", true)
+	if raw == null:
+		return {}
+	var parsed: Variant = JSON.parse_string(str(raw))
+	return parsed if typeof(parsed) == TYPE_DICTIONARY else {}
+
+func _safe_insets_to_godot(css_insets: Vector4, godot_viewport: Vector2, css_canvas_size: Vector2) -> Vector4:
+	var scale_x := godot_viewport.x / css_canvas_size.x if css_canvas_size.x > 0.0 else 1.0
+	var scale_y := godot_viewport.y / css_canvas_size.y if css_canvas_size.y > 0.0 else 1.0
+	return Vector4(css_insets.x * scale_x, css_insets.y * scale_y, css_insets.z * scale_x, css_insets.w * scale_y)
 
 func _update_safe_area(delta: float) -> void:
 	if not Engine.has_singleton("JavaScriptBridge"):
@@ -1447,9 +1628,13 @@ func _update_safe_area(delta: float) -> void:
 	if safe_area_refresh_elapsed < 0.5:
 		return
 	safe_area_refresh_elapsed = 0.0
+	var metrics := _query_browser_viewport_metrics()
 	var queried := _query_safe_insets()
-	if queried != safe_insets_css:
+	var canvas_rect: Dictionary = metrics.get("canvasRect", {})
+	var size := Vector2(float(canvas_rect.get("width", 0.0)), float(canvas_rect.get("height", 0.0)))
+	if queried != safe_insets_css or size.x > 0.0 and size.y > 0.0 and size != canvas_css_size:
 		safe_insets_css = queried
+		browser_viewport_metrics = metrics
 		call_deferred("_layout_ui")
 
 func _maplibre_call(expression: String) -> Variant:
@@ -1650,7 +1835,12 @@ func _sync_map_input_blockers() -> void:
 		if node is Control and node != map_view and node.visible:
 			var rect: Rect2 = node.get_global_rect()
 			if rect.size.x > 0.0 and rect.size.y > 0.0:
-				browser_block_rects.append({"x": rect.position.x, "y": rect.position.y, "width": rect.size.x, "height": rect.size.y})
+				browser_block_rects.append({
+					"x": canvas_css_origin.x + rect.position.x / maxf(css_to_ui.x, 0.001),
+					"y": canvas_css_origin.y + rect.position.y / maxf(css_to_ui.y, 0.001),
+					"width": rect.size.x / maxf(css_to_ui.x, 0.001),
+					"height": rect.size.y / maxf(css_to_ui.y, 0.001),
+				})
 	browser_block_rects_dirty = true
 
 func _flush_map_input_blockers() -> void:
@@ -1664,6 +1854,32 @@ func _safe_value(bridge: Object, side: String) -> float:
 	if typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT:
 		return clampf(float(value), 0.0, 80.0)
 	return 0.0
+
+func _control_bounds(control: Control) -> Dictionary:
+	if not is_instance_valid(control):
+		return {}
+	var bounds := control.get_global_rect()
+	return {"x": bounds.position.x, "y": bounds.position.y, "width": bounds.size.x, "height": bounds.size.y}
+
+func _publish_layout_diagnostics() -> void:
+	if not Engine.has_singleton("JavaScriptBridge"):
+		return
+	var payload := {
+		"godotViewport": {"width": viewport_size.x, "height": viewport_size.y},
+		"rootBounds": _control_bounds(self),
+		"hudBounds": _control_bounds(hud),
+		"bottomNavigationBounds": _control_bounds(bottom_nav),
+		"speedControlsBounds": _control_bounds(sim_controls),
+		"mapControlsBounds": _control_bounds(map_controls),
+		"bookingsButtonBounds": _control_bounds(bookings_button),
+		"mapLibreBoundsCss": browser_viewport_metrics.get("mapLibreRect", {}),
+		"canvasBoundsCss": browser_viewport_metrics.get("canvasRect", {}),
+		"safeAreaCss": browser_viewport_metrics.get("safeAreaCss", {}),
+		"safeAreaGodot": {"left": safe_insets.x, "top": safe_insets.y, "right": safe_insets.z, "bottom": safe_insets.w},
+		"cssToGodotScale": {"x": css_to_ui.x, "y": css_to_ui.y},
+		"canvasCssOrigin": {"x": canvas_css_origin.x, "y": canvas_css_origin.y},
+	}
+	_maplibre_call("window.IDMGameLayoutMetrics=%s" % JSON.stringify(payload))
 
 func _sheet_title() -> String:
 	match selected_tab:
@@ -1752,6 +1968,7 @@ func _toggle_world() -> void:
 	followed_rider_id = -1
 	status_label.text = "World overview" if world_map else "City map"
 	_refresh()
+	_layout_ui()
 
 func _set_subtab(name: String) -> void:
 	selected_subtab = name
@@ -2075,6 +2292,12 @@ func _set_button_variant(button: Button, variant: String) -> void:
 	pressed.bg_color = ThemeService.color("accent_fill")
 	button.add_theme_stylebox_override("pressed", pressed)
 	button.add_theme_color_override("font_color", Color("#04252d") if variant in ["action", "speed_selected"] else ThemeService.color("button_text"))
+	var compact_visual := button.get_node_or_null("CompactVisual") as PanelContainer
+	if is_instance_valid(compact_visual):
+		_set_compact_visual_variant(compact_visual, variant)
+		var compact_label := compact_visual.get_node_or_null("CompactVisualLabel") as Label
+		if is_instance_valid(compact_label):
+			compact_label.add_theme_color_override("font_color", Color("#04252d") if variant in ["action", "speed_selected"] else ThemeService.color("button_text"))
 	for icon in nav_icons.values():
 		if is_instance_valid(icon):
 			icon.queue_redraw()
@@ -2085,7 +2308,8 @@ func _set_button_variant(button: Button, variant: String) -> void:
 func _draw_nav_icon(icon: Control, kind: String, button: Button) -> void:
 	var variant := str(button.get_meta("ui_variant", "default"))
 	var color := ThemeService.color("accent") if variant == "selected" else ThemeService.color("muted")
-	icon.draw_set_transform(Vector2.ZERO, 0.0, Vector2(1.5, 1.5))
+	var icon_scale := minf(icon.size.x, icon.size.y) / 20.0 * 1.5
+	icon.draw_set_transform(Vector2.ZERO, 0.0, Vector2(icon_scale, icon_scale))
 	var points: PackedVector2Array
 	match kind:
 		"Map":
@@ -2484,11 +2708,14 @@ func _update_sim_controls() -> void:
 		available_label.text = "%d×  ·  %s" % [speed, "PAUSED" if paused else "LIVE"]
 	if is_instance_valid(pause_button):
 		pause_button.text = "Play" if paused else "Pause"
+		if is_instance_valid(pause_visual_label): pause_visual_label.text = pause_button.text
 		pause_button.tooltip_text = "Resume simulation" if paused else "Pause simulation"
 		_set_button_variant(pause_button, "speed")
 	for factor in speed_buttons:
 		var button: Button = speed_buttons[factor]
 		_set_button_variant(button, "speed_selected" if int(factor) == speed else "speed")
+		var visual_label := speed_visual_labels.get(int(factor)) as Label
+		if is_instance_valid(visual_label): visual_label.add_theme_color_override("font_color", Color("#04252d") if int(factor) == speed else ThemeService.color("button_text"))
 		button.tooltip_text = "Current speed %d times" % int(factor) if int(factor) == speed else "Set simulation speed to %d times" % int(factor)
 
 func _find_order(order_id: int) -> Dictionary:
@@ -2551,6 +2778,8 @@ func _refresh() -> void:
 	pending_jobs_label.text = "ORDERS  %d" % _waiting_count()
 	if is_instance_valid(bookings_button):
 		bookings_button.text = "Bookings (%d)" % _waiting_count()
+		if is_instance_valid(bookings_visual_label):
+			bookings_visual_label.text = "Bookings  %d" % _waiting_count()
 		bookings_button.accessibility_name = "Open waiting bookings, %d waiting" % _waiting_count()
 	_update_sim_controls()
 	if selected_tab == "Map" and status_label.text == "" and _find_order(selected_order).is_empty():
@@ -2564,7 +2793,7 @@ func _refresh() -> void:
 			child.queue_free()
 		var options: Array[String] = []
 		match selected_tab:
-			"Map": options = ["City", "World"]
+			"Map": options = []
 			"Operations": options = ["Fleet", "Company"]
 			"Finance": options = ["Overview", "Statements"]
 			_: options = ["Game", "Preferences"]

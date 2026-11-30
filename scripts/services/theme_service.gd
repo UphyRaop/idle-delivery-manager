@@ -41,8 +41,8 @@ func color(token: String) -> Color:
 		"button_text": "#eaf2f8" if dark else "#15313e",
 		"muted": "#91a8ba" if dark else "#566f7c",
 		"text": "#f1f6fa" if dark else "#172d38",
-		"accent": "#45d9ec" if dark else "#087d91",
-		"accent_fill": "#48d9e9" if dark else "#20b8cc",
+		"accent": "#40D4E5" if dark else "#087d91",
+		"accent_fill": "#40D4E5" if dark else "#20b8cc",
 		"status": "#53d5ba" if dark else "#16866d",
 		"rider": "#70e4f3" if dark else "#07889b",
 		"rider_back": "#06242e" if dark else "#d0eef2",
@@ -68,6 +68,23 @@ func control_height(token: String) -> int:
 
 func control_width(token: String) -> int:
 	return {"speed": 44, "pause": 58, "map": 48, "sheet_toggle": 76}.get(token, 44)
+
+## Rendered CSS-pixel targets for dense map overlays. These are visual
+## dimensions; the containing Godot Button retains its larger touch hit box.
+func map_ui_size(token: String) -> int:
+	return {
+		"speed_strip": 25,
+		"map_control": 28,
+		"map_icon": 16,
+		"attribution": 24,
+		"attribution_icon": 14,
+		"marker": 24,
+		"marker_icon": 14,
+		"booking_action": 26,
+		"bottom_nav": 32,
+		"nav_icon": 20,
+		"touch_target": 44,
+	}.get(token, 44)
 
 func panel_padding(token: String) -> int:
 	return {"compact": 6, "standard": 10, "roomy": 14}.get(token, 10)

@@ -5,7 +5,7 @@ const vm = require("node:vm");
 const mapContext = { window: {} };
 vm.runInNewContext(fs.readFileSync("web/map_overlay_layers.js", "utf8"), mapContext);
 const icons = mapContext.window.IDMMapIcons;
-assert.equal(icons.markerVisibleDiameter, 36, "marker circles have the approved visible diameter");
+assert.equal(icons.markerVisibleDiameter, 24, "marker circles have the approved visible diameter");
 assert.equal(icons.markerHitTarget, 48, "marker symbol hit box is a touch-friendly 48 CSS pixels");
 const expected = {
   rider_bicycle: "#22C55E",
@@ -43,8 +43,8 @@ for (const [service, iconId] of Object.entries({
 for (const [iconId, color] of Object.entries(expected)) {
   const svg = icons.svgFor(iconId);
   assert.match(svg, /width="48" height="48" viewBox="0 0 48 48"/, `${iconId} uses the shared 48px hit viewport`);
-  assert.match(svg, new RegExp(`<circle cx="24" cy="24" r="18" fill="${color}" stroke="#07151f" stroke-width="2"`), `${iconId} has the shared 36px solid circle and requested color`);
-  assert.match(svg, /transform="translate\(6 6\) scale\(\.75\)"/, `${iconId} keeps its white glyph inside the shared circle`);
+  assert.match(svg, new RegExp(`<circle cx="24" cy="24" r="12" fill="${color}" stroke="#07151f" stroke-width="2"`), `${iconId} has the shared 24px solid circle and requested color`);
+  assert.match(svg, /transform="translate\(14\.4 14\.4\) scale\(\.4\)"/, `${iconId} keeps a compact white glyph inside the shared circle`);
 }
 assert.match(icons.svgFor("rider_bicycle"), /<circle/);
 assert.match(icons.svgFor("driver_car"), /<path/);
