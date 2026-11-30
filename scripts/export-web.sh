@@ -34,7 +34,7 @@ cp assets/branding/idm-logo.svg assets/branding/idm-app-icon.svg "$staging/brand
 cp assets/branding/icons/* "$staging/brand/icons/"
 mkdir -p "$staging/vendor"
 cp web/vendor/maplibre-gl.js web/vendor/maplibre-gl.css web/vendor/MAPLIBRE-LICENSE.txt "$staging/vendor/"
-cp web/map_overlay_layers.js web/maplibre_bridge.js web/maplibre_bridge.css web/idm_viewport_metrics.js "$staging/"
+cp web/map_overlay_layers.js web/rider_tracking.js web/maplibre_bridge.js web/maplibre_bridge.css web/idm_viewport_metrics.js "$staging/"
 python3 - "$staging/index.html" <<'PY'
 from pathlib import Path
 import sys
@@ -291,6 +291,7 @@ html = html.replace(
     viewport_sync + '\n'
     '\t\t<script src="./vendor/maplibre-gl.js"></script>\n'
     '\t\t<script src="./map_overlay_layers.js"></script>\n'
+    '\t\t<script src="./rider_tracking.js"></script>\n'
     '\t\t<script src="./maplibre_bridge.js"></script>\n'
     '\t\t<script src="./idm_viewport_metrics.js"></script>\n'
     '\t\t<script src="index.js"></script>',
@@ -414,7 +415,7 @@ asset_base = "index-" + sha[:12]
 html = html_path.read_text()
 for asset in ["vendor/maplibre-gl.css", "maplibre_bridge.css"]:
     html = html.replace(f'href="./{asset}"', f'href="./{asset}?v={sha}"')
-for asset in ["vendor/maplibre-gl.js", "map_overlay_layers.js", "maplibre_bridge.js", "idm_viewport_metrics.js"]:
+for asset in ["vendor/maplibre-gl.js", "map_overlay_layers.js", "rider_tracking.js", "maplibre_bridge.js", "idm_viewport_metrics.js"]:
     html = html.replace(f'src="./{asset}"', f'src="./{asset}?v={sha}"')
 html = html.replace('src="index.js"', f'src="index.js?v={sha}"')
 config_match = re.search(r'const GODOT_CONFIG = (\{[^;]+\});', html)

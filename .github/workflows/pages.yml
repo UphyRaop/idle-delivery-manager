@@ -68,6 +68,7 @@ jobs:
           node tests/map_attribution_test.js
           node tests/map_overlay_layers_test.js
           node tests/map_icon_registry_test.js
+          node tests/rider_tracking_test.js
           node tests/viewport_metrics_test.js
           godot --headless --path . --script tests/road_router_acceptance.gd
           godot --headless --path . --script tests/route_simulation_test.gd

@@ -296,13 +296,7 @@ func _process(delta: float) -> void:
 		if followed_rider.is_empty():
 			map_camera.follow_enabled = false
 			followed_rider_id = -1
-		elif _maplibre_active():
-			follow_update_elapsed += delta
-			if follow_update_elapsed >= 0.08:
-				follow_update_elapsed = 0.0
-				var geo := geographic_service.uv_to_geo(followed_rider["position"])
-				_maplibre_call("window.IDMMap.setFollowTarget(%s, %s)" % [JSON.stringify(geo.x), JSON.stringify(geo.y)])
-		else:
+		elif not _maplibre_active():
 			map_camera.update_follow(delta, followed_rider["position"], _map_content_rect(map_view.size), map_view.size)
 	if not paused:
 		autosave_elapsed += delta
@@ -1732,6 +1726,11 @@ func _sync_geographic_overlays() -> void:
 			str(order.get("service_type", "parcel_logistics")),
 			Vector2(order.get("pickup", Vector2.ZERO)), Vector2(order.get("destination", Vector2.ZERO)),
 		])
+	for rider in riders:
+		var rider_id := int(rider.get("id", -1))
+		var active_sim: IDMRouteSimulation = route_simulations.get(rider_id)
+		if active_sim != null and active_sim.is_active():
+			signature_data.append(["rider-route", rider_id, active_sim.phase, int(rider.get("order_id", -1))])
 	var static_signature := JSON.stringify(signature_data)
 	var rider_features: Array[Dictionary] = []
 	for rider in riders:
@@ -1741,7 +1740,7 @@ func _sync_geographic_overlays() -> void:
 		var rider_busy := str(rider.get("status", "ready")) == "busy"
 		var assigned_order := _find_order(int(rider.get("order_id", -1))) if rider_busy else {}
 		var assigned_service := str(assigned_order.get("service_type", ""))
-		rider_features.append({
+		var rider_feature := {
 			"id": "rider-%d" % rider_id,
 			"kind": _partner_map_marker_kind(rider_busy, assigned_service),
 			"service": assigned_service,
@@ -1749,14 +1748,39 @@ func _sync_geographic_overlays() -> void:
 			"status": str(rider.get("status", "ready")),
 			"selected": rider_id == selected_rider_id or (not selected.is_empty() and int(selected.get("rider", -1)) == rider_id),
 			"coordinates": [rider_geo.x, rider_geo.y],
-		})
+		}
+		var active_route_sim: IDMRouteSimulation = route_simulations.get(rider_id)
+		if active_route_sim != null and active_route_sim.is_active():
+			rider_feature["routePhase"] = active_route_sim.phase
+			rider_feature["routeProgress"] = active_route_sim.time_on_leg_seconds
+			rider_feature["routeActive"] = true
+		rider_features.append(rider_feature)
+	var followed_marker_id := "rider-%d" % followed_rider_id if map_camera.follow_enabled and followed_rider_id >= 0 else ""
 	if static_signature == geographic_static_overlay_signature:
-		# Rider positions change every simulation frame; keep those updates small
-		# and synchronous while leaving road geometry in MapLibre's GeoJSON source.
-		_maplibre_call("window.IDMMap.setRiderPositions(%s)" % JSON.stringify(rider_features))
+		# One per-frame bridge payload carries both the marker and follow sample;
+		# MapLibre interpolates both from the same road-segment progress.
+		_maplibre_call("window.IDMMap.setRiderPositions(%s, %s)" % [JSON.stringify(rider_features), JSON.stringify(followed_marker_id)])
 		return
 	var route_features: Array[Dictionary] = []
+	var rider_route_features: Array[Dictionary] = []
 	var marker_features: Array[Dictionary] = []
+	for rider in riders:
+		var route_rider_id := int(rider.get("id", -1))
+		var route_sim: IDMRouteSimulation = route_simulations.get(route_rider_id)
+		if route_sim == null or not route_sim.is_active():
+			continue
+		var route_coordinates: Array = []
+		for point_value in route_sim.current_route_points():
+			var point_geo := geographic_service.uv_to_geo(Vector2(point_value))
+			route_coordinates.append([point_geo.x, point_geo.y])
+		var segment_times := route_sim.current_route_segment_times()
+		if route_coordinates.size() >= 2 and segment_times.size() == route_coordinates.size() - 1:
+			rider_route_features.append({
+				"id": "rider-%d" % route_rider_id,
+				"phase": route_sim.phase,
+				"coordinates": route_coordinates,
+			"segmentTimes": segment_times,
+			})
 	var selected_sim: IDMRouteSimulation
 	if not selected.is_empty():
 		selected_sim = route_simulations.get(int(selected.get("rider", -1)))
@@ -1809,9 +1833,10 @@ func _sync_geographic_overlays() -> void:
 				"coordinates": [pickup.x, pickup.y],
 			})
 	marker_features.append_array(rider_features)
-	var payload := {"routes": route_features, "markers": marker_features}
+	var payload := {"routes": route_features, "markers": marker_features, "riderRoutes": rider_route_features}
 	_maplibre_call("window.IDMMap.setGameplayOverlays(%s)" % JSON.stringify(payload))
 	geographic_static_overlay_signature = static_signature
+	_maplibre_call("window.IDMMap.setRiderPositions(%s, %s)" % [JSON.stringify(rider_features), JSON.stringify(followed_marker_id)])
 
 func _booking_marker_kind(service_id: String) -> String:
 	match service_id:
@@ -1941,8 +1966,7 @@ func _toggle_follow(rider_id: int) -> void:
 	followed_rider_id = rider_id
 	map_camera.set_follow(true, rider["position"], _map_content_rect(map_view.size), map_view.size)
 	if _maplibre_active():
-		var geo := geographic_service.uv_to_geo(rider["position"])
-		_maplibre_call("window.IDMMap.setFollowTarget(%s, %s)" % [JSON.stringify(geo.x), JSON.stringify(geo.y)])
+		_maplibre_call("window.IDMMap.setFollowRider(%s)" % JSON.stringify("rider-%d" % rider_id))
 	status_label.text = "Following partner %02d · pan map to stop" % rider_id
 	map_view.queue_redraw()
 	_refresh()
