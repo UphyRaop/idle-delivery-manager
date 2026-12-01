@@ -143,6 +143,58 @@ func current_route_segment_duration() -> float:
 	return total
 
 
+## Capture exact road geometry around an in-flight breakdown. The replacement
+## route can reach the preceding real road vertex, follow the partial edge to
+## the cargo, then continue along the remaining original road path.
+func interruption_resume_package() -> Dictionary:
+	if phase != PHASE_DROPOFF or dropoff_route.is_empty(): return {}
+	var progress := _progress_on_route(dropoff_route, time_on_leg_seconds)
+	var index := int(progress.get("segment_index", -1))
+	var fraction := clampf(float(progress.get("segment_fraction", 0.0)), 0.0, 1.0)
+	var points: Array = dropoff_route.get("points", [])
+	var lengths: Array = dropoff_route.get("segment_lengths_km", [])
+	var times: Array = dropoff_route.get("segment_times_seconds", [])
+	if index < 0 or index >= lengths.size() or index >= times.size(): return {}
+	var anchor := Vector2(points[index])
+	var current := Vector2(progress.get("uv", current_uv))
+	var approach_lengths: Array[float] = []
+	var approach_times: Array[float] = []
+	var approach_points: Array[Vector2] = [anchor]
+	if fraction > 0.0000001:
+		approach_points.append(current)
+		approach_lengths.append(float(lengths[index]) * fraction)
+		approach_times.append(float(times[index]) * fraction)
+	else:
+		approach_points.append(anchor)
+	var remaining_points: Array[Vector2] = [current]
+	var remaining_lengths: Array[float] = []
+	var remaining_times: Array[float] = []
+	var first_remainder := float(lengths[index]) * (1.0 - fraction)
+	var first_time := float(times[index]) * (1.0 - fraction)
+	if first_remainder > MIN_SEGMENT_KM:
+		remaining_points.append(Vector2(points[index + 1]))
+		remaining_lengths.append(first_remainder)
+		remaining_times.append(first_time)
+	for next_index in range(index + 1, lengths.size()):
+		remaining_points.append(Vector2(points[next_index + 1]))
+		remaining_lengths.append(float(lengths[next_index]))
+		remaining_times.append(float(times[next_index]))
+	if remaining_lengths.is_empty(): return {}
+	var approach_distance := 0.0
+	var approach_duration := 0.0
+	for distance in approach_lengths: approach_distance += distance
+	for duration in approach_times: approach_duration += duration
+	var remaining_distance := 0.0
+	var remaining_duration := 0.0
+	for distance in remaining_lengths: remaining_distance += distance
+	for duration in remaining_times: remaining_duration += duration
+	return {
+		"anchor":anchor,
+		"approach_route":{"ok":true,"points":approach_points,"segment_lengths_km":approach_lengths,"segment_times_seconds":approach_times,"distance_km":approach_distance,"estimated_time_seconds":approach_duration},
+		"dropoff_route":{"ok":true,"points":remaining_points,"segment_lengths_km":remaining_lengths,"segment_times_seconds":remaining_times,"distance_km":remaining_distance,"estimated_time_seconds":remaining_duration},
+	}
+
+
 func remaining_distance_km() -> float:
 	if phase == PHASE_PICKUP:
 		return maxf(0.0, float(pickup_route.get("distance_km", 0.0)) - distance_on_leg_km) + float(dropoff_route.get("distance_km", 0.0))
@@ -297,7 +349,7 @@ func _progress_on_route(route: Dictionary, elapsed_seconds: float) -> Dictionary
 		var segment_length := float(lengths[index])
 		if remaining <= segment_time or index == lengths.size() - 1:
 			var fraction := clampf(remaining / segment_time, 0.0, 1.0)
-			return {"uv": Vector2(points[index]).lerp(Vector2(points[index + 1]), fraction), "distance_km": distance_travelled + segment_length * fraction}
+			return {"uv": Vector2(points[index]).lerp(Vector2(points[index + 1]), fraction), "distance_km": distance_travelled + segment_length * fraction, "segment_index":index,"segment_fraction":fraction}
 		remaining -= segment_time
 		distance_travelled += segment_length
 	return {"uv": points[-1], "distance_km": distance_travelled}

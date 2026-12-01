@@ -16,6 +16,7 @@ var save_recovery_required := false
 var recovery_overlay: ColorRect
 var save_overlay: ColorRect
 var overwrite_confirmation_overlay: ColorRect
+var fleet_confirmation_dialog: ConfirmationDialog
 var new_game_confirmation: ColorRect
 var company_name_input: LineEdit
 var company_service_option: OptionButton
@@ -69,6 +70,7 @@ var available_label: Label
 var geographic_service := IDMGeographicService.new()
 var road_router := IDMRoadRouter.new()
 var simulation_clock := IDMSimulationClock.new()
+var fleet_workforce := IDMFleetWorkforceService.new()
 var route_simulations: Dictionary = {}
 var geographic_map_available := false
 var road_network_available := false
@@ -110,6 +112,15 @@ var hud: PanelContainer
 var sim_controls: PanelContainer
 var selected_tab := "Map"
 var selected_subtab := "City"
+var operations_section := "Overview"
+var workforce_search_text := ""
+var workforce_filter := "all"
+var workforce_page := 0
+var candidate_page := 0
+var vehicle_page := 0
+var performance_page := 0
+var finance_history_page := 0
+var finance_period_seconds := 0.0
 var sheet_expanded := false
 var last_tap_msec := 0
 var last_touch_input_msec := -1000
@@ -308,6 +319,9 @@ func _process(delta: float) -> void:
 
 func _advance_simulation_tick() -> void:
 	const STEP := IDMSimulationClock.FIXED_STEP_SECONDS
+	var workforce_result := fleet_workforce.advance_simulation(STEP, riders)
+	cash += float(workforce_result.get("cash_delta_sen", 0)) / 100.0
+	cost_total += float(workforce_result.get("expense_sen", 0)) / 100.0
 	# Preserve excess elapsed time at high speeds instead of dropping it after a
 	# long frame or creating only one booking when several intervals passed.
 	elapsed += STEP
@@ -320,7 +334,12 @@ func _advance_simulation_tick() -> void:
 		var rider_id := int(rider.get("id", -1))
 		if route_simulations.has(rider_id):
 			var simulation: IDMRouteSimulation = route_simulations[rider_id]
+			var distance_before := simulation.travelled_distance_km()
 			var events := simulation.advance(STEP, 1.0)
+			var distance_delta := maxf(0.0, simulation.travelled_distance_km() - distance_before)
+			var breakdown := fleet_workforce.record_distance(rider_id, distance_delta, STEP)
+			var active_order_for_distance := _find_order(int(rider.get("order_id",-1)))
+			if not active_order_for_distance.is_empty(): active_order_for_distance["current_partner_distance_km"] = float(active_order_for_distance.get("current_partner_distance_km",0.0)) + distance_delta
 			rider["position"] = simulation.current_uv
 			rider["remaining"] = simulation.estimated_remaining_seconds(1.0)
 			rider["route_state"] = simulation.to_save()
@@ -328,6 +347,9 @@ func _advance_simulation_tick() -> void:
 				var current_geo := geographic_service.uv_to_geo(rider["position"])
 				rider["latitude"] = current_geo.y
 				rider["longitude"] = current_geo.x
+			if breakdown and not events.has("delivered"):
+				_interrupt_booking_for_breakdown(rider, simulation)
+				continue
 			for route_event in events:
 				var active_order := _find_order(int(rider.get("order_id", -1)))
 				if route_event == "reached_pickup" and not active_order.is_empty():
@@ -335,6 +357,12 @@ func _advance_simulation_tick() -> void:
 					status_label.text = "Partner %02d collected the parcel" % rider_id
 				elif route_event == "delivered":
 					_finish_delivery(rider)
+					if breakdown:
+						rider["status"] = "offline"
+						var completed_worker := fleet_workforce.worker_by_id(str(fleet_workforce.rider_worker_index.get(rider_id,"")))
+						if not completed_worker.is_empty() and str(completed_worker.get("status","")) != "maintenance":
+							completed_worker["status"] = "maintenance"
+							completed_worker["online"] = false
 		elif legacy_map_mode:
 			# Retain progress for pre-geography saves in their original fictional coordinate space.
 			rider["remaining"] = float(rider.get("remaining", TRAVEL_SECONDS)) - STEP
@@ -2532,7 +2560,7 @@ func _partner_is_available(partner: Dictionary) -> bool:
 	return true
 
 func _partner_is_eligible_for_order(partner: Dictionary, order: Dictionary) -> bool:
-	if not _partner_is_available(partner) or order.is_empty():
+	if not _partner_is_available(partner) or order.is_empty() or not fleet_workforce.is_worker_dispatch_available(int(partner.get("id", -1))):
 		return false
 	var service := str(order.get("service_type", "parcel_logistics"))
 	var vehicle := str(partner.get("vehicle_type", ""))
@@ -2577,21 +2605,50 @@ func _partner_service_capabilities(vehicle_type: String, preferred_service: Stri
 			capabilities.append(service)
 		elif vehicle_type in ["van", "truck"] and service in ["parcel_logistics", "express_logistics"]:
 			capabilities.append(service)
-	if not capabilities.has(preferred_service) and preferred_service in IDMServicePricing.service_ids():
-		capabilities.append(preferred_service)
 	return capabilities
+
+func _combine_road_route_legs(first_route: Dictionary, second_route: Dictionary) -> Dictionary:
+	if not first_route.get("ok", false) or not second_route.get("ok", false):
+		return {"ok":false,"error":"A road route leg is unavailable"}
+	var first_points: Array = first_route.get("points", [])
+	var second_points: Array = second_route.get("points", [])
+	if first_points.size() < 2 or second_points.size() < 2 or Vector2(first_points[-1]).distance_to(Vector2(second_points[0])) > 0.00001:
+		return {"ok":false,"error":"Road route legs do not meet at the saved cargo anchor"}
+	var points: Array[Vector2] = [Vector2(first_points[0])]
+	var lengths: Array[float] = []
+	var times: Array[float] = []
+	for route in [first_route, second_route]:
+		var route_points: Array = route.get("points", [])
+		var route_lengths: Array = route.get("segment_lengths_km", [])
+		var route_times: Array = route.get("segment_times_seconds", [])
+		if route_lengths.size() != route_points.size() - 1 or route_times.size() != route_lengths.size():
+			return {"ok":false,"error":"Road route leg geometry is inconsistent"}
+		for index in route_lengths.size():
+			points.append(Vector2(route_points[index + 1]))
+			lengths.append(float(route_lengths[index]))
+			times.append(float(route_times[index]))
+	if lengths.is_empty():
+		return {"ok":true,"points":[points[0],points[0]],"segment_lengths_km":[],"segment_times_seconds":[],"distance_km":0.0,"estimated_time_seconds":0.0}
+	var distance := 0.0
+	var duration := 0.0
+	for value in lengths: distance += value
+	for value in times: duration += value
+	return {"ok":true,"points":points,"segment_lengths_km":lengths,"segment_times_seconds":times,"distance_km":distance,"estimated_time_seconds":duration}
 
 func _eligible_partner_candidates(order: Dictionary) -> Array[Dictionary]:
 	var candidates: Array[Dictionary] = []
-	if order.is_empty() or str(order.get("status", "")) != "Waiting":
+	var interrupted := str(order.get("status", "")) == "Interrupted" and bool(order.get("cargo_on_board", false))
+	if order.is_empty() or (str(order.get("status", "")) != "Waiting" and not interrupted):
 		return candidates
-	var pickup_uv: Vector2 = _as_vector2(order.get("pickup", ""), order.get("destination", Vector2.ZERO))
+	var pickup_uv: Vector2 = _as_vector2(order.get("interrupted_position", ""), order.get("destination", Vector2.ZERO)) if interrupted else _as_vector2(order.get("pickup", ""), order.get("destination", Vector2.ZERO))
+	var resume_data: Dictionary = order.get("interrupted_route_resume", {}) if interrupted else {}
+	var approach_anchor: Vector2 = _as_vector2(resume_data.get("anchor", ""), pickup_uv) if not resume_data.is_empty() else pickup_uv
 	var destination_uv: Vector2 = _as_vector2(order.get("destination", ""), Vector2.ZERO)
 	var dropoff_route: Dictionary = {}
 	if geographic_map_available and not legacy_map_mode:
 		if not road_network_available:
 			return candidates
-		dropoff_route = road_router.route_between_uv(pickup_uv, destination_uv)
+		dropoff_route = resume_data.get("dropoff_route", {}) if not resume_data.is_empty() else road_router.route_between_uv(pickup_uv, destination_uv)
 		if not dropoff_route.get("ok", false):
 			return candidates
 	for partner in riders:
@@ -2599,9 +2656,13 @@ func _eligible_partner_candidates(order: Dictionary) -> Array[Dictionary]:
 			continue
 		var candidate := {"rider_id": int(partner.get("id", -1)), "pickup_distance_km": 0.0, "simulation": null}
 		if geographic_map_available and not legacy_map_mode:
-			var pickup_route := road_router.route_between_uv(_as_vector2(partner.get("position", ""), Vector2.ZERO), pickup_uv)
+			var pickup_route := road_router.route_between_uv(_as_vector2(partner.get("position", ""), Vector2.ZERO), approach_anchor)
 			if not pickup_route.get("ok", false):
 				continue
+			if not resume_data.is_empty():
+				pickup_route = _combine_road_route_legs(pickup_route, resume_data.get("approach_route", {}))
+				if not pickup_route.get("ok", false):
+					continue
 			var simulation := IDMRouteSimulation.new()
 			if not simulation.initialize(pickup_route, dropoff_route, 25.0):
 				continue
@@ -2632,26 +2693,50 @@ func _has_reachable_partner(pickup_uv: Vector2, service_id: String = "") -> bool
 
 func _dispatch(order_id: int, requested_partner_id: int = -1) -> void:
 	var order := _find_order(order_id)
-	if order.is_empty() or order.get("status", "") != "Waiting":
+	var resuming_interrupted := not order.is_empty() and str(order.get("status", "")) == "Interrupted" and bool(order.get("cargo_on_board", false))
+	if order.is_empty() or (order.get("status", "") != "Waiting" and not resuming_interrupted):
 		return
-	if requested_partner_id < 0:
-		requested_partner_id = selected_dispatch_partner_id
 	var candidates := _eligible_partner_candidates(order)
 	if candidates.is_empty():
 		status_label.text = "No eligible available partner can reach this booking."
 		return
-	var selected_candidate: Dictionary = candidates[0]
+	if requested_partner_id < 0 and selected_dispatch_partner_id >= 0:
+		var selection_is_eligible := false
+		for candidate in candidates:
+			if int(candidate.get("rider_id", -1)) == selected_dispatch_partner_id:
+				selection_is_eligible = true
+				break
+		# Generic Operations/recovery dispatch should not get stuck on a stale
+		# map selection; only explicit row selections are treated as strict.
+		requested_partner_id = selected_dispatch_partner_id if selection_is_eligible else -1
+		if not selection_is_eligible: selected_dispatch_partner_id = -1
+	var ordered_candidates: Array[Dictionary] = []
 	if requested_partner_id >= 0:
 		var found := false
 		for candidate in candidates:
 			if int(candidate.get("rider_id", -1)) == requested_partner_id:
-				selected_candidate = candidate
+				ordered_candidates.append(candidate)
 				found = true
-				break
 		if not found:
 			status_label.text = "Selected partner is no longer eligible or available."
 			_schedule_waiting_bookings_refresh()
 			return
+	for candidate in candidates:
+		if int(candidate.get("rider_id",-1)) != requested_partner_id: ordered_candidates.append(candidate)
+	var selected_candidate: Dictionary = {}
+	var declined_count := 0
+	for candidate in ordered_candidates:
+		var offered_rider_id := int(candidate.get("rider_id",-1))
+		var offer_result := fleet_workforce.resolve_booking_offer(offered_rider_id,order_id,float(candidate.get("pickup_distance_km",0.0)))
+		if bool(offer_result.get("accepted",false)):
+			selected_candidate = candidate
+			break
+		declined_count += 1
+	if selected_candidate.is_empty():
+		status_label.text = "%d partner offer(s) declined · booking remains waiting" % declined_count
+		_save_game()
+		_refresh()
+		return
 	var available := -1
 	for index in riders.size():
 		if int(riders[index].get("id", -1)) == int(selected_candidate.get("rider_id", -1)):
@@ -2666,15 +2751,23 @@ func _dispatch(order_id: int, requested_partner_id: int = -1) -> void:
 		return
 	var simulation: IDMRouteSimulation = selected_candidate.get("simulation")
 	var rider_id := int(rider["id"])
+	var worker_id := str(fleet_workforce.rider_worker_index.get(rider_id, ""))
+	var worker := fleet_workforce.worker_by_id(worker_id)
+	if str(worker.get("workforce_type", "")) == "independent_partner":
+		order["approved_incentive_sen"] = fleet_workforce.estimate_peak_incentive(_waiting_count(), _ready_count())
 	if simulation != null:
 		route_simulations[rider_id] = simulation
 		rider["route_state"] = simulation.to_save()
 		rider["position"] = simulation.current_uv
 		rider["remaining"] = simulation.estimated_remaining_seconds(float(speed))
-		order["route_distance_km"] = simulation.total_distance_km()
+		order["route_distance_km"] = float(order.get("prior_route_distance_km", 0.0)) + simulation.total_distance_km()
 		order["route_eta_seconds"] = simulation.estimated_remaining_seconds(float(speed))
-		order["status"] = "On route to pickup"
-		status_label.text = "Partner %02d dispatched · %.1f km road route" % [rider_id, simulation.total_distance_km()]
+		order["status"] = "On route to delivery" if resuming_interrupted else "On route to pickup"
+		if resuming_interrupted:
+			order.erase("interrupted_position")
+			order.erase("interrupted_route_resume")
+		var incentive_sen := int(order.get("approved_incentive_sen", 0))
+		status_label.text = "Partner %02d dispatched · %.1f km road route%s" % [rider_id, simulation.total_distance_km(), " · RM%.2f peak incentive" % (float(incentive_sen)/100.0) if incentive_sen > 0 else ""]
 	else:
 		# Preserve old prototype trips only inside legacy saves and their fictional coordinate space.
 		rider["remaining"] = TRAVEL_SECONDS
@@ -2683,8 +2776,57 @@ func _dispatch(order_id: int, requested_partner_id: int = -1) -> void:
 		status_label.text = "Rider %02d dispatched on legacy route" % rider_id
 	rider["status"] = "busy"
 	rider["order_id"] = order_id
+	order["current_partner_distance_km"] = 0.0
+	fleet_workforce.set_worker_delivering(rider_id, true)
 	order["rider"] = rider_id
 	selected_order = order_id
+	_save_game()
+	_refresh()
+
+func _interrupt_booking_for_breakdown(rider: Dictionary, simulation: IDMRouteSimulation) -> void:
+	var rider_id := int(rider.get("id", -1))
+	var order := _find_order(int(rider.get("order_id", -1)))
+	if order.is_empty() or str(order.get("status", "")) in ["Delivered", "Cancelled", "Failed", "Returned"]:
+		return
+	var active_leg_distance := float(order.get("current_partner_distance_km",simulation.travelled_distance_km()))
+	var worker_id := str(fleet_workforce.rider_worker_index.get(rider_id,""))
+	var broken_worker := fleet_workforce.worker_by_id(worker_id)
+	if str(broken_worker.get("workforce_type","")) == "independent_partner" and active_leg_distance > 0.0:
+		var vehicle_config: Dictionary = IDMFleetEconomyConfig.VEHICLES.get(str(broken_worker.get("vehicle_type","motorcycle")),IDMFleetEconomyConfig.VEHICLES["motorcycle"])
+		var condition_factor := 1.0+(1.0-clampf(float(broken_worker.get("vehicle_condition",100.0))/100.0,0.0,1.0))*(float(fleet_workforce.policies.get("poor_condition_fuel_factor",1.25))-1.0)
+		var personal_fuel := int(round(active_leg_distance/float(vehicle_config.get("fuel_km_l",45.0))*float(fleet_workforce.policies.get("fuel_price_sen_per_litre",IDMFleetEconomyConfig.FUEL_PRICE_SEN_PER_LITRE))*float(fleet_workforce.policies.get("traffic_fuel_factor",1.12))*condition_factor))
+		broken_worker["estimated_fuel_spend_sen"] = int(broken_worker.get("estimated_fuel_spend_sen",0))+personal_fuel
+	order["prior_partner_distance_km"] = float(order.get("prior_partner_distance_km",0.0))+active_leg_distance
+	order["current_partner_distance_km"] = 0.0
+	if simulation.phase == IDMRouteSimulation.PHASE_PICKUP:
+		# The partner failed before pickup, so cargo remains with its merchant and
+		# the booking safely returns to the waiting queue.
+		order["status"] = "Waiting"
+		order["rider"] = -1
+		order["prior_route_distance_km"] = float(order.get("prior_route_distance_km", 0.0)) + simulation.travelled_distance_km()
+		order.erase("cargo_on_board")
+		order.erase("interrupted_position")
+		status_label.text = "Partner vehicle breakdown before pickup · booking returned to queue"
+	else:
+		# Cargo remains at the exact current route coordinate. A replacement must
+		# route to this point before continuing to the original destination.
+		order["status"] = "Interrupted"
+		order["cargo_on_board"] = true
+		order["interrupted_position"] = rider.get("position", Vector2.ZERO)
+		var resume_package := simulation.interruption_resume_package()
+		if not resume_package.is_empty(): order["interrupted_route_resume"] = resume_package
+		order["interrupted_rider_id"] = rider_id
+		order["prior_route_distance_km"] = float(order.get("prior_route_distance_km", 0.0)) + simulation.travelled_distance_km()
+		order["rider"] = -1
+		status_label.text = "Vehicle breakdown · cargo secured · assign a replacement partner"
+	rider["status"] = "offline"
+	rider["order_id"] = -1
+	rider.erase("route_state")
+	rider["remaining"] = 0.0
+	route_simulations.erase(rider_id)
+	if followed_rider_id == rider_id:
+		map_camera.follow_enabled = false
+		followed_rider_id = -1
 	_save_game()
 	_refresh()
 
@@ -2694,38 +2836,52 @@ func _finish_delivery(rider: Dictionary) -> void:
 		return
 	if not str(order.get("status", "")).begins_with("On route") or int(order.get("rider", -1)) != int(rider.get("id", -2)):
 		return
-	var payout: float = order["payout"]
-	var operating_cost := 18.0
-	cash += payout - operating_cost
-	revenue_total += payout
+	var route_distance := float(order.get("route_distance_km", 0.0))
+	var route_simulation: IDMRouteSimulation = route_simulations.get(int(rider.get("id", -1)))
+	if route_simulation != null:
+		route_distance = float(order.get("prior_route_distance_km", 0.0)) + route_simulation.total_distance_km()
+	var settlement := fleet_workforce.record_completed_booking(order, rider, route_distance,float(order.get("current_partner_distance_km",route_distance)))
+	if not settlement.get("ok", false):
+		status_label.text = "Delivery recorded, but settlement needs review: %s" % str(settlement.get("error", "unknown"))
+		return
+	var payout := float(settlement.get("gross_booking_sen", 0)) / 100.0
+	var company_revenue := float(settlement.get("revenue_sen", 0)) / 100.0
+	var operating_cost := float(settlement.get("expense_sen", 0)) / 100.0
+	cash += float(settlement.get("cash_delta_sen", 0)) / 100.0
+	revenue_total += company_revenue
 	cost_total += operating_cost
 	delivered += 1
 	order["status"] = "Delivered"
 	order["delivered_at"] = Time.get_unix_time_from_system()
 	rider["status"] = "ready"
+	fleet_workforce.set_worker_delivering(int(rider.get("id", -1)), false)
 	rider["order_id"] = -1
 	rider.erase("route_state")
 	rider["position"] = order["destination"]
 	route_simulations.erase(int(rider.get("id", -1)))
-	status_label.text = "Delivered  +RM%.2f  ·  cost RM%.2f" % [payout, operating_cost]
+	status_label.text = "Delivered · booking %s · company share RM%.2f" % [_format_rm(payout), company_revenue]
 	# Return control to the map after a completed stop; keep the outcome visible in the compact sheet.
 	sheet_expanded = false
 	_save_game()
 	_refresh()
 
 func _hire_rider() -> void:
-	if cash < 120:
-		status_label.text = "Need RM120 to recruit partner"
-		return
-	cash -= 120
+	var service_profile := player_company_service if player_company_service in IDMServicePricing.service_ids() else "parcel_logistics"
 	var new_position := road_router.random_location_for_view(get_viewport_rect().size) if geographic_map_available and not legacy_map_mode and road_network_available else Vector2(0.5, 0.5)
 	if geographic_map_available and not legacy_map_mode and (not road_network_available or new_position.x < 0.0):
-		cash += 120
 		status_label.text = "No connected road recruitment location is available"
 		return
-	var service_profile := player_company_service if player_company_service in IDMServicePricing.service_ids() else "parcel_logistics"
+	var candidate_result := fleet_workforce.generate_candidate("independent_partner", _partner_service_capabilities(_partner_vehicle_for_service(service_profile), service_profile), _partner_vehicle_for_service(service_profile))
+	if not candidate_result.get("ok", false): return
+	var hire_result := fleet_workforce.accept_candidate(str(candidate_result.candidate.id), int(round(cash * 100.0)))
+	if not hire_result.get("ok", false):
+		status_label.text = "Partner recruitment failed: %s" % str(hire_result.get("error", "unknown"))
+		return
+	cash += float(hire_result.get("cash_delta_sen", 0)) / 100.0
 	var vehicle_type := _partner_vehicle_for_service(service_profile)
-	riders.append({"id": next_rider_id, "status": "ready", "order_id": -1, "remaining": 0.0, "position": new_position, "vehicle_type": vehicle_type, "capacity": _partner_capacity_for_vehicle(vehicle_type), "service_eligibility": _partner_service_capabilities(vehicle_type, service_profile)})
+	var new_rider_id := next_rider_id
+	riders.append({"id": new_rider_id, "status": "ready", "order_id": -1, "remaining": 0.0, "position": new_position, "vehicle_type": vehicle_type, "capacity": _partner_capacity_for_vehicle(vehicle_type), "service_eligibility": _partner_service_capabilities(vehicle_type, service_profile)})
+	fleet_workforce.link_worker_to_rider(str(hire_result.worker.id),new_rider_id)
 	next_rider_id += 1
 	status_label.text = "Rider hired and ready"
 	_save_game()
@@ -2902,18 +3058,7 @@ func _refresh() -> void:
 					order_list.add_child(_label(map_caption, 12, "#91a8ba"))
 		"Operations":
 			if selected_subtab == "Fleet":
-				order_list.add_child(_label("PARTNER NETWORK", 11, "#91a8ba"))
-				var fleet_row := HBoxContainer.new()
-				fleet_row.add_theme_constant_override("separation", ThemeService.dense_space("sm"))
-				order_list.add_child(fleet_row)
-				fleet_row.add_child(_metric_card("AVAILABLE", str(_ready_count())))
-				fleet_row.add_child(_metric_card("ON ROUTE", str(_busy_count())))
-				fleet_row.add_child(_metric_card("TOTAL", str(riders.size())))
-				var hire := _button("Recruit partner  ·  %s" % _format_rm(120.0), _hire_rider)
-				hire.custom_minimum_size.y = _ui_size(ThemeService.control_height("standard"))
-				hire.disabled = cash < 120
-				_set_button_variant(hire, "action")
-				order_list.add_child(hire)
+				_render_fleet_operations(order_list)
 			else:
 				order_list.add_child(_label("COMPANY · %s" % player_company_name, 12, "#f1f6fa"))
 				var company_row := HBoxContainer.new()
@@ -2940,6 +3085,7 @@ func _refresh() -> void:
 			totals_row.add_child(_metric_card("OPERATING COST", _format_rm(cost_total)))
 			totals_row.add_child(_metric_card("COMPLETED JOBS", str(delivered)))
 			order_list.add_child(_label("Revenue and costs reflect completed deliveries in this save.", 11, "#91a8ba"))
+			_render_workforce_finance(order_list)
 		"Settings":
 			if selected_subtab == "Preferences":
 				order_list.add_child(_label("APPEARANCE", 11, "#91a8ba"))
@@ -2987,6 +3133,596 @@ func _refresh() -> void:
 	if is_instance_valid(map_view):
 		map_view.queue_redraw()
 	_layout_ui()
+
+func _render_fleet_operations(target: VBoxContainer) -> void:
+	var sections := ["Overview", "Bookings", "Workforce", "Vehicles", "Maintenance", "Performance", "Policies"]
+	var section_bar := HFlowContainer.new()
+	section_bar.add_theme_constant_override("h_separation", ThemeService.dense_space("xs"))
+	section_bar.add_theme_constant_override("v_separation", ThemeService.dense_space("xs"))
+	target.add_child(section_bar)
+	for section in sections:
+		var section_button := _button(section, func(): _set_operations_section(section))
+		section_button.custom_minimum_size = Vector2(_ui_size(86), _ui_size(44))
+		_set_button_variant(section_button, "selected" if operations_section == section else "quiet")
+		section_bar.add_child(section_button)
+	var summary := fleet_workforce.workforce_summary()
+	match operations_section:
+		"Overview":
+			target.add_child(_label("FLEET & WORKFORCE OVERVIEW", 11, "#91a8ba"))
+			var metrics := HFlowContainer.new()
+			for pair in [["WORKFORCE",str(summary.total)],["PARTNERS",str(summary.partners)],["EMPLOYEES",str(summary.employees)],["AVAILABLE",str(summary.available)],["ACTIVE",str(summary.busy)],["COMPANY VEHICLES",str(summary.company_vehicles)]]:
+				metrics.add_child(_metric_card(pair[0], pair[1]))
+			target.add_child(metrics)
+			target.add_child(_label("Waiting bookings: %d  ·  Deliveries completed: %d" % [_waiting_count(), delivered], 12, "#c4d3dd"))
+			if summary.maintenance_vehicles > 0:
+				target.add_child(_label("%d company vehicle(s) need maintenance." % summary.maintenance_vehicles, 12, "#f0ad68"))
+			_add_section_jump(target, "Recruit workforce", "Workforce")
+			_add_section_jump(target, "Manage company vehicles", "Vehicles")
+			_add_section_jump(target, "Review upcoming costs", "Policies")
+		"Bookings":
+			target.add_child(_label("WAITING %d  ·  ACTIVE %d  ·  COMPLETED %d" % [_waiting_count(),_busy_count(),delivered], 12, "#f1f6fa"))
+			target.add_child(_label("Dispatch remains available from map booking pins and Waiting Bookings. Eligibility now respects workforce status and assigned company vehicles.", 12, "#a8bac8"))
+			var waiting_page_button := _button("Open Waiting Bookings", _open_waiting_bookings_page)
+			waiting_page_button.custom_minimum_size.y = _ui_size(46)
+			target.add_child(waiting_page_button)
+			for order in orders:
+				if str(order.get("status", "")) == "Interrupted":
+					target.add_child(_label("Booking %s · INTERRUPTED · cargo held at breakdown location" % str(order.get("id", "")), 12, "#f0ad68"))
+					var recovery_button := _button("Assign replacement partner", func(): _dispatch(int(order.get("id", -1))))
+					_set_button_variant(recovery_button, "action")
+					target.add_child(recovery_button)
+				elif str(order.get("status", "")) in ["On route", "On route to pickup", "On route to delivery"]:
+					target.add_child(_label("Booking %s · %s · Partner %02d" % [str(order.get("id", "")),str(order.get("status", "")),int(order.get("rider", -1))], 12, "#c4d3dd"))
+		"Workforce":
+			target.add_child(_label("INDEPENDENT PARTNERS & COMPANY EMPLOYEES", 11, "#91a8ba"))
+			var workforce_filters := HBoxContainer.new()
+			var worker_search := LineEdit.new()
+			worker_search.placeholder_text = "Search workforce"
+			worker_search.text = workforce_search_text
+			worker_search.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			worker_search.text_submitted.connect(_apply_workforce_search)
+			workforce_filters.add_child(worker_search)
+			var worker_type := OptionButton.new()
+			worker_type.add_item("All", 0)
+			worker_type.add_item("Partners", 1)
+			worker_type.add_item("Employees", 2)
+			worker_type.select(1 if workforce_filter == "independent_partner" else 2 if workforce_filter == "employee" else 0)
+			worker_type.item_selected.connect(_apply_workforce_filter)
+			workforce_filters.add_child(worker_type)
+			target.add_child(workforce_filters)
+			var recruit_row := HBoxContainer.new()
+			var partner_recruit := _button("Recruit Partner", func(): _create_recruitment_candidate("independent_partner"))
+			var employee_recruit := _button("Recruit Employee", func(): _create_recruitment_candidate("employee"))
+			partner_recruit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			employee_recruit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			recruit_row.add_child(partner_recruit)
+			recruit_row.add_child(employee_recruit)
+			target.add_child(recruit_row)
+			var campaign_row := HFlowContainer.new()
+			campaign_row.add_child(_button("Partner Campaign · RM250", func(): _launch_recruitment("independent_partner")))
+			campaign_row.add_child(_button("Employee Campaign · RM250", func(): _launch_recruitment("employee")))
+			target.add_child(campaign_row)
+			for campaign in fleet_workforce.campaigns:
+				if campaign.get("status", "") == "active":
+					var active_campaign_row := VBoxContainer.new()
+					var active_campaign_summary := _label("Campaign %s · %s · remaining refundable %s" % [campaign.id,str(campaign.workforce_type),_format_rm(float(campaign.remaining_sen)/100.0)], 11, "#a8bac8")
+					active_campaign_summary.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+					active_campaign_row.add_child(active_campaign_summary)
+					active_campaign_row.add_child(_button("Cancel + refund", func(): _cancel_recruitment_campaign(str(campaign.get("id", "")))))
+					target.add_child(active_campaign_row)
+			if not fleet_workforce.campaigns.is_empty(): target.add_child(_label("Advertising is expensed as candidates are generated; cancelling refunds the unused balance.",10,"#8197a8"))
+			var pending_candidates: Array[Dictionary] = []
+			for candidate_record in fleet_workforce.candidates:
+				if candidate_record.get("status", "") == "candidate": pending_candidates.append(candidate_record)
+			var candidate_pages := maxi(1,int(ceil(float(pending_candidates.size())/float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
+			candidate_page = clampi(candidate_page,0,candidate_pages-1)
+			var candidate_start := candidate_page*IDMFleetWorkforceService.MAX_WORKER_PAGE
+			var candidate_end := mini(pending_candidates.size(),candidate_start+IDMFleetWorkforceService.MAX_WORKER_PAGE)
+			for candidate_index in range(candidate_start,candidate_end):
+				var candidate: Dictionary = pending_candidates[candidate_index]
+				var candidate_row := VBoxContainer.new()
+				var profile := _label("%s · %s · %s · Reliability %.0f%%" % [candidate.name,str(candidate.workforce_type).replace("_"," "),str(candidate.vehicle_type),float(candidate.reliability)], 11, "#c4d3dd")
+				profile.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				candidate_row.add_child(profile)
+				var candidate_actions := HBoxContainer.new()
+				candidate_actions.add_child(_button("Accept", func(): _accept_recruitment_candidate(str(candidate.id))))
+				candidate_actions.add_child(_button("Reject", func(): _reject_recruitment_candidate(str(candidate.id))))
+				candidate_row.add_child(candidate_actions)
+				target.add_child(candidate_row)
+			if not pending_candidates.is_empty():
+				var candidate_pager := HBoxContainer.new()
+				candidate_pager.add_child(_button("Previous candidates",func(): _change_candidate_page(-1)))
+				candidate_pager.add_child(_label("%d–%d of %d · page %d/%d" % [candidate_start+1,candidate_end,pending_candidates.size(),candidate_page+1,candidate_pages],11,"#a8bac8"))
+				candidate_pager.add_child(_button("Next candidates",func(): _change_candidate_page(1)))
+				target.add_child(candidate_pager)
+			var filtered_workers: Array[Dictionary] = []
+			for worker in fleet_workforce.workers:
+				if workforce_filter != "all" and str(worker.get("workforce_type", "")) != workforce_filter: continue
+				if not workforce_search_text.is_empty() and not str(worker.get("name", "")).to_lower().contains(workforce_search_text.to_lower()): continue
+				filtered_workers.append(worker)
+			var page_count := maxi(1, int(ceil(float(filtered_workers.size()) / float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
+			workforce_page = clampi(workforce_page, 0, page_count - 1)
+			var page_start := workforce_page * IDMFleetWorkforceService.MAX_WORKER_PAGE
+			var page_end := mini(filtered_workers.size(), page_start + IDMFleetWorkforceService.MAX_WORKER_PAGE)
+			for worker_index in range(page_start, page_end):
+				var worker: Dictionary = filtered_workers[worker_index]
+				var row := VBoxContainer.new()
+				var status := _label("%s · %s · %s · Lv.%d" % [str(worker.get("name","Partner")),str(worker.get("workforce_type","partner")).replace("_"," "),str(worker.get("status","offline")),int(worker.get("experience",1))], 11, "#f1f6fa")
+				status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				row.add_child(status)
+				var worker_actions := HFlowContainer.new()
+				if worker.get("status", "") not in ["delivering","training","maintenance","suspended"]:
+					worker_actions.add_child(_button("Online" if not worker.get("online",false) else "Offline", func(): _toggle_worker_online(str(worker.id))))
+				if worker.get("workforce_type", "") == "independent_partner" and worker.get("status", "") == "available":
+					worker_actions.add_child(_button("Break", func(): _set_worker_availability(str(worker.id),"on_break")))
+				elif worker.get("workforce_type", "") == "employee":
+					worker_actions.add_child(_button("06–14", func(): _apply_employee_shift(str(worker.id),6,14)))
+					worker_actions.add_child(_button("14–22", func(): _apply_employee_shift(str(worker.id),14,22)))
+					worker_actions.add_child(_button("22–06", func(): _apply_employee_shift(str(worker.id),22,6)))
+				row.add_child(worker_actions)
+				target.add_child(row)
+				var training_actions := HFlowContainer.new()
+				for training_id in IDMFleetEconomyConfig.TRAINING:
+					var training_config: Dictionary = IDMFleetEconomyConfig.TRAINING[training_id]
+					var skill_level := int(worker.get("skills", {}).get(str(training_config.get("skill", "")), 0))
+					training_actions.add_child(_button("%s %d/5 · %s" % [str(training_config.get("label", training_id)), skill_level, _format_rm(float(training_config.get("cost_sen", 0))/100.0)], func(): _train_worker(str(worker.id), str(training_id))))
+				target.add_child(training_actions)
+				var compensation_row := HFlowContainer.new()
+				var allowance_value := int(worker.get("partner_allowance_sen",worker.get("employee_allowance_sen",0)))
+				compensation_row.add_child(_label("Allowance %s/job" % _format_rm(float(allowance_value)/100.0),10,"#a8bac8"))
+				compensation_row.add_child(_button("Allowance −RM0.50",func(): _change_worker_allowance(str(worker.id),allowance_value-50)))
+				compensation_row.add_child(_button("Allowance +RM0.50",func(): _change_worker_allowance(str(worker.id),allowance_value+50)))
+				if str(worker.get("workforce_type","")) == "independent_partner":
+					var worker_share := int(worker.get("partner_share_bps_override",fleet_workforce.policies.get("partner_share_bps",8000)))
+					compensation_row.add_child(_label("Share %.0f%%" % (float(worker_share)/100.0),10,"#a8bac8"))
+					compensation_row.add_child(_button("Share −5%",func(): _change_worker_compensation(str(worker.id),worker_share-500)))
+					compensation_row.add_child(_button("Share +5%",func(): _change_worker_compensation(str(worker.id),worker_share+500)))
+				target.add_child(compensation_row)
+			var workforce_pager := HBoxContainer.new()
+			workforce_pager.add_child(_button("Previous", func(): _change_workforce_page(-1)))
+			workforce_pager.add_child(_label("%d–%d of %d · page %d/%d" % [page_start + 1, page_end, filtered_workers.size(), workforce_page + 1, page_count], 11, "#a8bac8"))
+			workforce_pager.add_child(_button("Next", func(): _change_workforce_page(1)))
+			target.add_child(workforce_pager)
+		"Vehicles":
+			target.add_child(_label("COMPANY-OWNED AND LEASED VEHICLES · PARTNER VEHICLES REMAIN PARTNER ASSETS", 11, "#91a8ba"))
+			var buy_row := HFlowContainer.new()
+			for vehicle_type in ["motorcycle", "car", "van", "truck"]:
+				var config: Dictionary = IDMFleetEconomyConfig.VEHICLES[vehicle_type]
+				buy_row.add_child(_button("Buy %s · %s" % [config.label,_format_rm(float(config.purchase_sen)/100.0)], func(): _confirm_fleet_purchase(vehicle_type,"cash",false)))
+			target.add_child(buy_row)
+			var finance_row := HFlowContainer.new()
+			for vehicle_type in ["motorcycle", "car", "van", "truck"]:
+				var config: Dictionary = IDMFleetEconomyConfig.VEHICLES[vehicle_type]
+				finance_row.add_child(_button("Finance %s" % config.label, func(): _confirm_fleet_purchase(vehicle_type,"finance",false)))
+				finance_row.add_child(_button("Lease %s" % config.label, func(): _confirm_fleet_purchase(vehicle_type,"lease",false)))
+				finance_row.add_child(_button("Used %s" % config.label, func(): _confirm_fleet_purchase(vehicle_type,"cash",true)))
+			target.add_child(finance_row)
+			var active_vehicles: Array[Dictionary] = []
+			for listed_vehicle in fleet_workforce.vehicles:
+				if listed_vehicle.get("ownership", "") != "disposed": active_vehicles.append(listed_vehicle)
+			var vehicle_pages := maxi(1, int(ceil(float(active_vehicles.size()) / float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
+			vehicle_page = clampi(vehicle_page, 0, vehicle_pages - 1)
+			var vehicle_start := vehicle_page * IDMFleetWorkforceService.MAX_WORKER_PAGE
+			var vehicle_end := mini(active_vehicles.size(), vehicle_start + IDMFleetWorkforceService.MAX_WORKER_PAGE)
+			for vehicle_index in range(vehicle_start, vehicle_end):
+				var vehicle: Dictionary = active_vehicles[vehicle_index]
+				var row := HBoxContainer.new()
+				var detail := _label("%s · %s · %.0f%% · %s · %s km" % [str(vehicle.model),str(vehicle.ownership).replace("_"," "),float(vehicle.condition),str(vehicle.status),str(snappedf(float(vehicle.mileage_km),0.1))], 11, "#c4d3dd")
+				detail.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				row.add_child(detail)
+				if vehicle.get("assigned_worker_id", "") == "":
+					for worker in fleet_workforce.workers:
+						if worker.get("workforce_type", "") == "employee" and worker.get("vehicle_id", "") == "" and worker.get("vehicle_type", "") == vehicle.get("category", ""):
+							row.add_child(_button("Assign", func(): _assign_vehicle(str(worker.id),str(vehicle.id),int(worker.rider_id))))
+							break
+				if vehicle.get("ownership", "") == "company_owned" and vehicle.get("assigned_worker_id", "") == "": row.add_child(_button("Sell", func(): _confirm_vehicle_sale(str(vehicle.id))))
+				target.add_child(row)
+			var vehicle_pager := HBoxContainer.new()
+			vehicle_pager.add_child(_button("Previous", func(): _change_vehicle_page(-1)))
+			vehicle_pager.add_child(_label("%d–%d of %d · page %d/%d" % [vehicle_start + 1, vehicle_end, active_vehicles.size(), vehicle_page + 1, vehicle_pages], 11, "#a8bac8"))
+			vehicle_pager.add_child(_button("Next", func(): _change_vehicle_page(1)))
+			target.add_child(vehicle_pager)
+		"Maintenance":
+			target.add_child(_label("EXTERNAL WORKSHOP · SIMULATED COSTS AND DOWNTIME", 11, "#91a8ba"))
+			for vehicle in fleet_workforce.vehicles:
+				if vehicle.get("ownership", "") not in ["company_owned","leased"]: continue
+				var row := HBoxContainer.new()
+				var detail := _label("%s · %.0f%% · %.0f / %.0f km · %s" % [str(vehicle.model),float(vehicle.condition),float(vehicle.mileage_km)-float(vehicle.last_service_mileage_km),float(vehicle.service_interval_km),str(vehicle.status)], 11, "#c4d3dd")
+				detail.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				row.add_child(detail)
+				if vehicle.get("status", "") not in ["delivering","maintenance","disposed"]:
+					row.add_child(_button("Service", func(): _maintain_vehicle(str(vehicle.id),"routine")))
+					row.add_child(_button("Repair", func(): _maintain_vehicle(str(vehicle.id),"repair")))
+				target.add_child(row)
+			target.add_child(_label("INDEPENDENT PARTNER VEHICLES · PARTNER-PAID",11,"#91a8ba"))
+			for partner_worker in fleet_workforce.workers:
+				if str(partner_worker.get("workforce_type","")) != "independent_partner": continue
+				var partner_condition := float(partner_worker.get("vehicle_condition",100.0))
+				if partner_condition >= 90.0 and str(partner_worker.get("status","")) != "maintenance": continue
+				var partner_row := HBoxContainer.new()
+				var partner_detail := _label("%s · %s · %.0f%% · %s · own expense %s" % [str(partner_worker.get("name","Partner")),str(partner_worker.get("vehicle_type","motorcycle")),partner_condition,str(partner_worker.get("status","offline")),_format_rm(float(partner_worker.get("partner_personal_maintenance_spend_sen",0))/100.0)],11,"#c4d3dd")
+				partner_detail.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				partner_row.add_child(partner_detail)
+				if str(partner_worker.get("status","")) != "maintenance":
+					partner_row.add_child(_button("Partner service",func(): _partner_vehicle_maintenance(str(partner_worker.id),"routine")))
+					partner_row.add_child(_button("Partner repair",func(): _partner_vehicle_maintenance(str(partner_worker.id),"repair")))
+				target.add_child(partner_row)
+			target.add_child(_button("Automatic maintenance: %s" % ("On" if fleet_workforce.policies.get("auto_maintenance_enabled",false) else "Off"), _toggle_automatic_maintenance))
+			target.add_child(_label("Independent partners pay their own workshop costs; no company cash or expense is posted.", 11, "#a8bac8"))
+		"Performance":
+			var performance := fleet_workforce.performance_summary()
+			target.add_child(_label("COMPLETED %d · ON-TIME %.1f%% · ACCEPTANCE %.1f%% · AVG RATING %.2f · %.2f deliveries/hour" % [performance.completed_jobs,performance.on_time_rate*100.0,performance.acceptance_rate*100.0,performance.average_rating,performance.deliveries_per_working_hour], 12, "#f1f6fa"))
+			for snapshot in fleet_workforce.performance_history.slice(maxi(0,fleet_workforce.performance_history.size()-7)):
+				target.add_child(_label("Daily snapshot · %s jobs · on time %.1f%% · rating %.2f" % [str(snapshot.get("completed_jobs",0)),float(snapshot.get("on_time_rate",0.0))*100.0,float(snapshot.get("average_rating",0.0))],10,"#91a8ba"))
+			for alert in fleet_workforce.events:
+				if str(alert.get("type","")) == "retention_alert":
+					target.add_child(_label("Retention alert · %s satisfaction %.0f%%" % [str(alert.get("source_id","worker")),float(alert.get("satisfaction",0.0))],11,"#f0ad68"))
+			var ranked_workers: Array[Dictionary] = fleet_workforce.workers.duplicate()
+			ranked_workers.sort_custom(func(left: Dictionary, right: Dictionary) -> bool: return int(left.get("company_contribution_sen", 0)) > int(right.get("company_contribution_sen", 0)))
+			var performance_pages := maxi(1, int(ceil(float(ranked_workers.size()) / float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
+			performance_page = clampi(performance_page,0,performance_pages-1)
+			var performance_start := performance_page * IDMFleetWorkforceService.MAX_WORKER_PAGE
+			var performance_end := mini(ranked_workers.size(),performance_start+IDMFleetWorkforceService.MAX_WORKER_PAGE)
+			for worker_index in range(performance_start,performance_end):
+				var worker: Dictionary = ranked_workers[worker_index]
+				var single := fleet_workforce.performance_summary(str(worker.id))
+				var row := VBoxContainer.new()
+				var detail := _label("%s · %d jobs · %.1f%% on-time · %.1f stars · RM%.2f contribution" % [str(worker.name),int(single.completed_jobs),float(single.on_time_rate)*100.0,float(single.average_rating),float(single.company_contribution_sen)/100.0], 11, "#c4d3dd")
+				detail.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				row.add_child(detail)
+				var actions := HFlowContainer.new()
+				actions.add_child(_button("Coach", func(): _worker_action(str(worker.id),"coach")))
+				if worker.get("employment_status", "active") == "active":
+					if str(worker.get("status","")) == "suspended":
+						actions.add_child(_button("Reinstate", func(): _worker_action(str(worker.id),"reinstate")))
+					else:
+						actions.add_child(_button("Suspend", func(): _worker_action(str(worker.id),"suspend")))
+						actions.add_child(_button("Warn", func(): _worker_action(str(worker.id),"warn")))
+						actions.add_child(_button("Improvement plan", func(): _worker_action(str(worker.id),"improvement_plan")))
+						actions.add_child(_button("Terminate", func(): _worker_action(str(worker.id),"terminate")))
+				elif worker.get("employment_status", "") == "terminated":
+					actions.add_child(_label("Former worker",10,"#91a8ba"))
+				else:
+					actions.add_child(_button("Reinstate", func(): _worker_action(str(worker.id),"reinstate")))
+				row.add_child(actions)
+				target.add_child(row)
+			var performance_pager := HBoxContainer.new()
+			performance_pager.add_child(_button("Previous", func(): _change_performance_page(-1)))
+			performance_pager.add_child(_label("%d–%d of %d · page %d/%d" % [performance_start+1,performance_end,ranked_workers.size(),performance_page+1,performance_pages],11,"#a8bac8"))
+			performance_pager.add_child(_button("Next", func(): _change_performance_page(1)))
+			target.add_child(performance_pager)
+		"Policies":
+			target.add_child(_label("COMPENSATION & OPERATING POLICIES", 11, "#91a8ba"))
+			target.add_child(_label("Partner share: %.0f%% · payout every %d days" % [float(fleet_workforce.policies.partner_share_bps)/100.0,int(fleet_workforce.policies.partner_payout_interval_seconds/86400.0)], 12, "#f1f6fa"))
+			var share_row := HBoxContainer.new()
+			share_row.add_child(_button("Partner share −5%", func(): _change_policy("partner_share_bps",int(fleet_workforce.policies.partner_share_bps)-500)))
+			share_row.add_child(_button("Partner share +5%", func(): _change_policy("partner_share_bps",int(fleet_workforce.policies.partner_share_bps)+500)))
+			target.add_child(share_row)
+			target.add_child(_label("Peak incentive cap: %s · Simulated fuel price: RM%.2f / L" % [_format_rm(float(fleet_workforce.policies.peak_incentive_sen)/100.0),float(fleet_workforce.policies.fuel_price_sen_per_litre)/100.0],12,"#c4d3dd"))
+			target.add_child(_label("Performance bonus: %s · Employee per-delivery incentive: %s" % [_format_rm(float(fleet_workforce.policies.performance_bonus_sen)/100.0),_format_rm(float(fleet_workforce.policies.employee_delivery_incentive_sen)/100.0)],12,"#c4d3dd"))
+			var expense_policy_row := HFlowContainer.new()
+			expense_policy_row.add_child(_button("Incentive −RM1",func(): _change_policy("peak_incentive_sen",int(fleet_workforce.policies.peak_incentive_sen)-100)))
+			expense_policy_row.add_child(_button("Incentive +RM1",func(): _change_policy("peak_incentive_sen",int(fleet_workforce.policies.peak_incentive_sen)+100)))
+			expense_policy_row.add_child(_button("Fuel −RM0.25/L",func(): _change_policy("fuel_price_sen_per_litre",int(fleet_workforce.policies.fuel_price_sen_per_litre)-25)))
+			expense_policy_row.add_child(_button("Fuel +RM0.25/L",func(): _change_policy("fuel_price_sen_per_litre",int(fleet_workforce.policies.fuel_price_sen_per_litre)+25)))
+			expense_policy_row.add_child(_button("Bonus −RM0.50",func(): _change_policy("performance_bonus_sen",int(fleet_workforce.policies.performance_bonus_sen)-50)))
+			expense_policy_row.add_child(_button("Bonus +RM0.50",func(): _change_policy("performance_bonus_sen",int(fleet_workforce.policies.performance_bonus_sen)+50)))
+			expense_policy_row.add_child(_button("Employee +RM0.50/job",func(): _change_policy("employee_delivery_incentive_sen",int(fleet_workforce.policies.employee_delivery_incentive_sen)+50)))
+			target.add_child(expense_policy_row)
+			target.add_child(_label("Employee base salary: %s / month · Employer contribution: %.1f%% · Simulated annual income tax: %.1f%%" % [_format_rm(float(fleet_workforce.policies.employee_base_salary_sen)/100.0),float(fleet_workforce.policies.employer_contribution_bps)/100.0,float(fleet_workforce.policies.simulated_business_tax_bps)/100.0], 12, "#c4d3dd"))
+			target.add_child(_label("Tax is a configurable game assumption, not statutory tax advice.", 10, "#91a8ba"))
+			var estimated := 0
+			for bill in fleet_workforce.upcoming_expenses(): estimated += int(bill.get("amount_sen", 0))
+			target.add_child(_label("Current obligations and next instalments: %s" % _format_rm(float(estimated)/100.0), 12, "#f0ad68" if estimated > int(cash*100.0) else "#a8bac8"))
+			var threshold := _button("Auto-maintenance threshold: %.0f%%" % float(fleet_workforce.policies.maintenance_threshold), _cycle_maintenance_threshold)
+			target.add_child(threshold)
+
+func _render_workforce_finance(target: VBoxContainer) -> void:
+	var income := fleet_workforce.income_statement()
+	var balance := fleet_workforce.balance_sheet()
+	var flow := fleet_workforce.cash_flow_statement()
+	var payouts := int(fleet_workforce._account_credit_balance("partner_payable"))
+	target.add_child(_label("PHASE 2 FINANCIAL RECORDS · SEN-BASED DOUBLE-ENTRY", 11, "#91a8ba"))
+	if selected_subtab == "Statements":
+		var period_row := HBoxContainer.new()
+		period_row.add_child(_label("Reporting period", 11, "#a8bac8"))
+		var period_select := OptionButton.new()
+		period_select.add_item("All history", 0)
+		period_select.add_item("Last 24 hours", 1)
+		period_select.add_item("Last 7 days", 2)
+		period_select.add_item("Last 30 days", 3)
+		period_select.add_item("Last 365 days", 4)
+		period_select.select(0 if finance_period_seconds <= 0.0 else 1 if finance_period_seconds == 86400.0 else 2 if finance_period_seconds == 604800.0 else 3 if finance_period_seconds == 2592000.0 else 4)
+		period_select.item_selected.connect(_select_finance_period)
+		period_row.add_child(period_select)
+		target.add_child(period_row)
+		var selected_period := fleet_workforce.income_statement_for_period(finance_period_seconds)
+		flow = fleet_workforce.cash_flow_for_period(finance_period_seconds)
+		target.add_child(_label("INCOME STATEMENT", 12, "#40D4E5"))
+		target.add_child(_label("Gross booking value  %s\nPlatform revenue  %s\nOperating expenses  %s\nNet profit  %s" % [_format_rm(float(selected_period.gross_booking_value_sen)/100.0),_format_rm(float(selected_period.revenue_sen)/100.0),_format_rm(float(selected_period.expense_sen)/100.0),_format_rm(float(selected_period.net_profit_sen)/100.0)], 12, "#f1f6fa"))
+		target.add_child(_label("BALANCE SHEET", 12, "#40D4E5"))
+		target.add_child(_label("Assets  %s\nLiabilities  %s\nEquity  %s\nPartner payable  %s · Payroll / bills due  %s\n%s" % [_format_rm(float(balance.assets_sen)/100.0),_format_rm(float(balance.liabilities_sen)/100.0),_format_rm(float(balance.equity_sen)/100.0),_format_rm(float(payouts)/100.0),_format_rm(float(balance.liabilities_due_sen)/100.0),"Reconciled" if balance.balanced else "RECONCILIATION ERROR"], 12, "#f1f6fa" if balance.balanced else "#ef4444"))
+		target.add_child(_label("CASH FLOW", 12, "#40D4E5"))
+		target.add_child(_label("Opening cash %s · Net movement %s · Closing cash %s · %s" % [_format_rm(float(flow.opening_cash_sen)/100.0),_format_rm(float(flow.net_change_sen)/100.0),_format_rm(float(flow.closing_cash_sen)/100.0),"Reconciled" if flow.reconciled else "RECONCILIATION ERROR"], 12, "#f1f6fa" if flow.reconciled else "#ef4444"))
+		target.add_child(_label("CASH FLOW DETAIL  ·  OPERATING %s  ·  INVESTING %s  ·  FINANCING %s" % [_format_rm(float(flow.operating_sen)/100.0),_format_rm(float(flow.investing_sen)/100.0),_format_rm(float(flow.financing_sen)/100.0)], 11, "#c4d3dd"))
+		target.add_child(_label("RECENT TRANSACTIONS", 12, "#40D4E5"))
+		var history_page := fleet_workforce.transaction_history_page(8,finance_history_page)
+		var recent: Array[Dictionary] = history_page.get("items",[])
+		if recent.is_empty(): target.add_child(_label("No posted transactions yet.", 11, "#91a8ba"))
+		for transaction in recent:
+			var signed_amount := int(transaction.get("debits_sen", 0))
+			var source_label := str(transaction.get("source_id", "Transaction")).replace("_", " ").capitalize()
+			target.add_child(_label("%s  ·  %s  ·  %s" % [source_label, _format_rm(float(signed_amount)/100.0), _simulation_time_label(float(transaction.get("simulation_seconds", 0.0)))], 11, "#c4d3dd"))
+		if int(history_page.get("page_count",1)) > 1:
+			var history_pager := HBoxContainer.new()
+			history_pager.add_child(_button("Older transactions",func(): _change_finance_history_page(1)))
+			history_pager.add_child(_label("Page %d/%d · %d transactions" % [finance_history_page+1,int(history_page.page_count),int(history_page.transaction_count)],10,"#91a8ba"))
+			history_pager.add_child(_button("Newer transactions",func(): _change_finance_history_page(-1)))
+			target.add_child(history_pager)
+	else:
+		target.add_child(_label("PLATFORM SHARE %s · PARTNER PAYABLE %s · COMPANY ASSETS %s · UPCOMING BILLS %s" % [_format_rm(float(income.revenue_sen)/100.0),_format_rm(float(payouts)/100.0),_format_rm(float(balance.vehicles_sen)/100.0),_format_rm(float(balance.liabilities_due_sen)/100.0)], 11, "#c4d3dd"))
+
+func _select_finance_period(index: int) -> void:
+	finance_period_seconds = [0.0, 86400.0, 604800.0, 2592000.0, 31536000.0][clampi(index, 0, 4)]
+	finance_history_page = 0
+	_refresh()
+
+func _change_finance_history_page(direction: int) -> void:
+	var pages := int(fleet_workforce.transaction_history_page(8,finance_history_page).get("page_count",1))
+	finance_history_page = clampi(finance_history_page+direction,0,pages-1)
+	_refresh()
+
+func _simulation_time_label(seconds: float) -> String:
+	var total_minutes := int(floor(maxf(0.0, seconds) / 60.0))
+	var day := int(floor(float(total_minutes) / 1440.0)) + 1
+	var hour := int(floor(float(total_minutes % 1440) / 60.0))
+	var minute := total_minutes % 60
+	return "Day %d · %02d:%02d" % [day, hour, minute]
+
+func _set_operations_section(section: String) -> void:
+	operations_section = section
+	_refresh()
+
+func _apply_workforce_search(query: String) -> void:
+	workforce_search_text = query.strip_edges()
+	workforce_page = 0
+	_refresh()
+
+func _apply_workforce_filter(index: int) -> void:
+	workforce_filter = "independent_partner" if index == 1 else "employee" if index == 2 else "all"
+	workforce_page = 0
+	_refresh()
+
+func _change_workforce_page(direction: int) -> void:
+	workforce_page = maxi(0, workforce_page + direction)
+	_refresh()
+
+func _change_candidate_page(direction: int) -> void:
+	candidate_page = maxi(0,candidate_page+direction)
+	_refresh()
+
+func _change_vehicle_page(direction: int) -> void:
+	vehicle_page = maxi(0, vehicle_page + direction)
+	_refresh()
+
+func _change_performance_page(direction: int) -> void:
+	performance_page = maxi(0, performance_page + direction)
+	_refresh()
+
+func _add_section_jump(target: VBoxContainer, label: String, section: String) -> void:
+	var button := _button(label, func(): _set_operations_section(section))
+	button.custom_minimum_size.y = _ui_size(44)
+	target.add_child(button)
+
+func _create_recruitment_candidate(workforce_type: String) -> void:
+	var service := player_company_service if player_company_service in IDMServicePricing.service_ids() else "parcel_logistics"
+	var vehicle_type := _partner_vehicle_for_service(service)
+	var result := fleet_workforce.generate_candidate(workforce_type, _partner_service_capabilities(vehicle_type,service), vehicle_type)
+	if result.get("ok",false): status_label.text = "Candidate profile ready for review"
+	_refresh()
+
+func _launch_recruitment(workforce_type: String) -> void:
+	var service := player_company_service if player_company_service in IDMServicePricing.service_ids() else "parcel_logistics"
+	var vehicle_type := _partner_vehicle_for_service(service)
+	var result := fleet_workforce.launch_recruitment_campaign(workforce_type,_partner_service_capabilities(vehicle_type,service),25000,vehicle_type)
+	if result.get("ok",false): cash += float(result.get("cash_delta_sen",0))/100.0
+	else: status_label.text = "Recruitment campaign failed: %s" % str(result.get("error","unknown"))
+	_refresh()
+
+func _cancel_recruitment_campaign(campaign_id: String) -> void:
+	var result := fleet_workforce.cancel_recruitment_campaign(campaign_id)
+	if result:
+		cash = float(fleet_workforce.cash_sen) / 100.0
+		status_label.text = "Recruitment campaign cancelled · unused advertising budget refunded"
+	else:
+		status_label.text = "Campaign could not be cancelled"
+	_refresh()
+
+func _accept_recruitment_candidate(candidate_id: String) -> void:
+	var pos := road_router.random_location_for_view(get_viewport_rect().size) if road_network_available else Vector2(0.5,0.5)
+	if geographic_map_available and not legacy_map_mode and pos.x < 0.0:
+		status_label.text = "No connected road recruitment location is available"
+		return
+	var result := fleet_workforce.accept_candidate(candidate_id,int(round(cash*100.0)))
+	if not result.get("ok",false):
+		status_label.text = "Recruitment failed: %s" % str(result.get("error","unknown"))
+		_refresh()
+		return
+	cash += float(result.get("cash_delta_sen",0))/100.0
+	var worker: Dictionary = result.worker
+	var rider_id := next_rider_id
+	fleet_workforce.link_worker_to_rider(str(worker.get("id","")),rider_id)
+	riders.append({"id":rider_id,"status":"ready" if worker.get("workforce_type","") == "independent_partner" else "offline","order_id":-1,"remaining":0.0,"position":pos,"vehicle_type":worker.get("vehicle_type","motorcycle"),"capacity":float(worker.get("vehicle_capacity",_partner_capacity_for_vehicle(str(worker.get("vehicle_type","motorcycle"))))),"service_eligibility":worker.get("service_eligibility",[]),"workforce_type":worker.get("workforce_type","")})
+	next_rider_id += 1
+	if worker.get("workforce_type","") == "employee": worker["status"] = "offline"
+	status_label.text = "%s hired. Assign a company vehicle to activate employees." % str(worker.get("name","Worker"))
+	_save_game()
+	_refresh()
+
+func _reject_recruitment_candidate(candidate_id: String) -> void:
+	fleet_workforce.reject_candidate(candidate_id)
+	_refresh()
+
+func _assign_vehicle(worker_id: String, vehicle_id: String, rider_id: int) -> void:
+	var result := fleet_workforce.assign_company_vehicle(worker_id,vehicle_id,rider_id)
+	if result.get("ok",false):
+		for rider in riders:
+			if int(rider.get("id",-1)) == rider_id: rider["status"] = "ready" if result.worker.get("status","") == "available" else "offline"
+	else: status_label.text = "Vehicle assignment failed: %s" % str(result.get("error","unknown"))
+	_save_game()
+	_refresh()
+
+func _purchase_vehicle(vehicle_type: String, method: String) -> void:
+	_purchase_vehicle_with_used(vehicle_type,method,false)
+
+func _purchase_vehicle_with_used(vehicle_type: String, method: String, is_used: bool) -> void:
+	var result := fleet_workforce.purchase_company_vehicle(vehicle_type,method,is_used,int(round(cash*100.0)))
+	if result.get("ok",false):
+		cash += float(result.get("cash_delta_sen",0))/100.0
+		status_label.text = "%s added to company fleet" % str(result.vehicle.model)
+	else: status_label.text = "Vehicle purchase failed: %s" % str(result.get("error","unknown"))
+	_save_game()
+	_refresh()
+
+func _sell_vehicle(vehicle_id: String) -> void:
+	var result := fleet_workforce.resell_company_vehicle(vehicle_id,int(round(cash*100.0)))
+	if result.get("ok",false): cash += float(result.get("cash_delta_sen",0))/100.0
+	else: status_label.text = "Vehicle sale failed: %s" % str(result.get("error","unknown"))
+	_save_game()
+	_refresh()
+
+func _confirm_fleet_action(title_text: String, message: String, action: Callable) -> void:
+	if is_instance_valid(fleet_confirmation_dialog): fleet_confirmation_dialog.queue_free()
+	fleet_confirmation_dialog = ConfirmationDialog.new()
+	fleet_confirmation_dialog.title = title_text
+	fleet_confirmation_dialog.dialog_text = message
+	fleet_confirmation_dialog.ok_button_text = "Confirm"
+	fleet_confirmation_dialog.cancel_button_text = "Cancel"
+	add_child(fleet_confirmation_dialog)
+	var dialog := fleet_confirmation_dialog
+	dialog.confirmed.connect(func():
+		action.call()
+		if is_instance_valid(dialog): dialog.queue_free()
+		fleet_confirmation_dialog = null
+	)
+	dialog.canceled.connect(func():
+		if is_instance_valid(dialog): dialog.queue_free()
+		fleet_confirmation_dialog = null
+	)
+	dialog.popup_centered(Vector2i(mini(420,int(viewport_size.x-24)),220))
+
+func _confirm_fleet_purchase(vehicle_type: String, method: String, is_used: bool) -> void:
+	var config: Dictionary = IDMFleetEconomyConfig.VEHICLES.get(vehicle_type,{})
+	var purchase := int(round(float(config.get("purchase_sen",0))*(0.72 if is_used else 1.0)))
+	var due := purchase if method == "cash" else int(round(float(purchase)*(0.25 if method == "finance" else 0.1)))
+	var detail := "%s %s via %s. %s due now." % ["Used" if is_used else "New",str(config.get("label",vehicle_type)),method,_format_rm(float(due)/100.0)]
+	_confirm_fleet_action("Confirm vehicle acquisition",detail,func(): _purchase_vehicle_with_used(vehicle_type,method,is_used))
+
+func _confirm_vehicle_sale(vehicle_id: String) -> void:
+	var vehicle := fleet_workforce.vehicle_by_id(vehicle_id)
+	var estimate := int(round(float(vehicle.get("book_value_sen",0))*clampf(float(vehicle.get("condition",100.0))/100.0,0.1,1.0)*0.75))
+	_confirm_fleet_action("Confirm vehicle sale","Sell %s for an estimated %s. Any outstanding finance must be cleared from proceeds." % [str(vehicle.get("model","vehicle")),_format_rm(float(estimate)/100.0)],func(): _sell_vehicle(vehicle_id))
+
+func _maintain_vehicle(vehicle_id: String, kind: String) -> void:
+	var result := fleet_workforce.start_vehicle_maintenance(vehicle_id,kind,int(round(cash*100.0)))
+	if result.get("ok",false):
+		cash += float(result.get("cash_delta_sen",0))/100.0
+		cost_total += float(result.get("cost_sen",0))/100.0
+		var vehicle := fleet_workforce.vehicle_by_id(vehicle_id)
+		var assigned_worker := fleet_workforce.worker_by_id(str(vehicle.get("assigned_worker_id","")))
+		for rider in riders:
+			if not assigned_worker.is_empty() and int(rider.get("id",-1)) == int(assigned_worker.get("rider_id",-2)): rider["status"] = "offline"
+	else: status_label.text = "Maintenance failed: %s" % str(result.get("error","unknown"))
+	_save_game()
+	_refresh()
+
+func _partner_vehicle_maintenance(worker_id: String, kind: String) -> void:
+	var result := fleet_workforce.start_partner_vehicle_maintenance(worker_id,kind)
+	if result.get("ok",false):
+		var worker := fleet_workforce.worker_by_id(worker_id)
+		for rider in riders:
+			if int(rider.get("id",-1)) == int(worker.get("rider_id",-2)) and str(rider.get("status","")) != "busy":
+				rider["status"] = "offline"
+		status_label.text = "Partner maintenance started · personal estimated cost %s · no platform expense" % _format_rm(float(result.get("personal_cost_sen",0))/100.0)
+	else:
+		status_label.text = "Partner maintenance unavailable: %s" % str(result.get("error","unknown"))
+	_save_game()
+	_refresh()
+
+func _toggle_automatic_maintenance() -> void:
+	fleet_workforce.policies["auto_maintenance_enabled"] = not bool(fleet_workforce.policies.get("auto_maintenance_enabled",false))
+	_save_game()
+	_refresh()
+
+func _toggle_worker_online(worker_id: String) -> void:
+	var worker := fleet_workforce.worker_by_id(worker_id)
+	var target := "offline" if bool(worker.get("online",false)) else "available"
+	_set_worker_availability(worker_id,target)
+
+func _set_worker_availability(worker_id: String, target: String) -> void:
+	var result := fleet_workforce.set_availability(worker_id,target,riders)
+	if not result.get("ok",false): status_label.text = "Availability update failed: %s" % str(result.get("error","unknown"))
+	_save_game()
+	_refresh()
+
+func _apply_employee_shift(worker_id: String, start_hour: int, end_hour: int) -> void:
+	if not fleet_workforce.set_employee_shift(worker_id,start_hour,end_hour): status_label.text = "Employee shift could not be updated"
+	else: status_label.text = "Employee shift updated · %02d:00–%02d:00" % [start_hour,end_hour]
+	_save_game()
+	_refresh()
+
+func _train_worker(worker_id: String, training_id: String = "safe_driving") -> void:
+	var result := fleet_workforce.train_worker(worker_id,training_id,int(round(cash*100.0)))
+	if result.get("ok",false): cash += float(result.get("cash_delta_sen",0))/100.0
+	else: status_label.text = "Training could not start: %s" % str(result.get("error","unknown"))
+	_save_game()
+	_refresh()
+
+func _worker_action(worker_id: String, action: String) -> void:
+	if action in ["suspend", "terminate"]:
+		var action_label := "Terminate worker" if action == "terminate" else "Suspend worker"
+		_confirm_fleet_action(action_label, "Confirm %s for this worker?" % action_label.to_lower(), func(): _apply_worker_action(worker_id, action))
+		return
+	_apply_worker_action(worker_id, action)
+
+func _apply_worker_action(worker_id: String, action: String) -> void:
+	var result := fleet_workforce.apply_performance_action(worker_id,action)
+	if not result.get("ok",false): status_label.text = "Action unavailable: %s" % str(result.get("error","unknown"))
+	if action == "terminate" and result.get("ok", false):
+		var terminated: Dictionary = result.get("worker", {})
+		for rider in riders:
+			if int(rider.get("id", -1)) == int(terminated.get("rider_id", -2)) and str(rider.get("status", "")) != "busy": rider["status"] = "offline"
+	_save_game()
+	_refresh()
+
+func _change_policy(key: String, value: int) -> void:
+	fleet_workforce.update_policy(key,value)
+	_save_game()
+	_refresh()
+
+func _change_worker_compensation(worker_id: String, share_bps: int) -> void:
+	var worker := fleet_workforce.worker_by_id(worker_id)
+	var allowance := int(worker.get("partner_allowance_sen",0))
+	var result := fleet_workforce.set_worker_compensation(worker_id,share_bps,allowance)
+	if not result.get("ok",false): status_label.text = "Compensation change unavailable: %s" % str(result.get("error","unknown"))
+	_save_game()
+	_refresh()
+
+func _change_worker_allowance(worker_id: String, allowance_sen: int) -> void:
+	var worker := fleet_workforce.worker_by_id(worker_id)
+	var share := int(worker.get("partner_share_bps_override",fleet_workforce.policies.get("partner_share_bps",8000))) if str(worker.get("workforce_type","")) == "independent_partner" else -1
+	var result := fleet_workforce.set_worker_compensation(worker_id,share,allowance_sen)
+	if not result.get("ok",false): status_label.text = "Allowance change unavailable: %s" % str(result.get("error","unknown"))
+	_save_game()
+	_refresh()
+
+func _cycle_maintenance_threshold() -> void:
+	var values := [30.0,45.0,60.0,75.0]
+	var current := float(fleet_workforce.policies.get("maintenance_threshold",45.0))
+	var index := (values.find(current)+1)%values.size()
+	fleet_workforce.update_policy("maintenance_threshold",values[index])
+	_save_game()
+	_refresh()
 
 func _metric_card(title: String, value: String) -> Control:
 	var card := PanelContainer.new()
@@ -3616,6 +4352,7 @@ func _build_save_payload() -> Dictionary:
 		"cost_total": cost_total,
 		"delivered": delivered,
 		"riders": riders,
+		"fleet_workforce": fleet_workforce.to_save(),
 		"orders": orders,
 		"next_order_id": next_order_id,
 		"next_rider_id": next_rider_id,
@@ -3958,6 +4695,7 @@ func _load_game(override_payload: Dictionary = {}) -> void:
 	simulation_clock.set_speed(speed)
 	orders.assign(data.get("orders", []))
 	riders.assign(data.get("riders", []))
+	fleet_workforce.restore_or_migrate(data.get("fleet_workforce", {}), riders, cash, int(data.get("saved_at", 0)))
 	if riders.is_empty():
 		save_recovery_required = true
 		return
@@ -4058,6 +4796,7 @@ func _new_game(persist: bool = true) -> void:
 			rider["coordinate_reference"] = "EPSG:4326"
 		riders.append(rider)
 		next_rider_id += 1
+	fleet_workforce.begin_new_session(riders, cash, int(Time.get_unix_time_from_system()))
 	if persist:
 		_save_game()
 
