@@ -185,9 +185,15 @@ func _run() -> void:
 	var resumed_partner_id := int(resumed_order.get("rider",-1))
 	_check(str(resumed_order.get("status","")) == "On route to delivery" and resumed_partner_id >= 0,"eligible replacement partner is routed from the cargo location toward its destination")
 	for _frame in 1000:
-		if str(game.call("_find_order",recovery_order_id).get("status","")) == "Delivered": break
+		# Completed orders can be pruned immediately when the waiting-order queue
+		# is full. Use the durable settlement record as well as the transient
+		# order status so this integration assertion does not depend on render or
+		# spawn timing.
+		if str(game.call("_find_order",recovery_order_id).get("status","")) == "Delivered" or service.ledger.transaction_is_posted("booking_completion_%d" % recovery_order_id): break
 		game.call("_process",0.1)
-	_check(str(game.call("_find_order",recovery_order_id).get("status","")) == "Delivered","replacement partner completes the road-routed delivery")
+	var recovery_settled := service.ledger.transaction_is_posted("booking_completion_%d" % recovery_order_id)
+	var recovered_order: Dictionary = game.call("_find_order",recovery_order_id)
+	_check(recovery_settled and (recovered_order.is_empty() or str(recovered_order.get("status","")) == "Delivered") and str(game.call("_find_rider",resumed_partner_id).get("status","")) == "ready","replacement partner completes and settles the road-routed delivery")
 	var recovered_cash_delta := 0
 	for journal_line in service.ledger.entries:
 		if str(journal_line.get("transaction_id", "")) == "booking_completion_%d" % recovery_order_id and str(journal_line.get("account", "")) == "cash":
