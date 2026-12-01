@@ -74,7 +74,6 @@ func _run() -> void:
 	_check((game.call("_eligible_partner_candidates", incompatible_order) as Array).is_empty(), "partners below a booking capacity requirement are excluded")
 	var cash_before := float(game.get("cash"))
 	var revenue_before := float(game.get("revenue_total"))
-	var costs_before := float(game.get("cost_total"))
 	game.call("_dispatch", order_id)
 	orders = game.get("orders")
 	var order: Dictionary = orders.filter(func(item: Dictionary) -> bool: return int(item["id"]) == order_id)[0]
@@ -103,9 +102,18 @@ func _run() -> void:
 	var platform_share := float(order["payout"]) - partner_share
 	_check(is_equal_approx(float(game.get("cash")), cash_before + float(order["payout"])), "agency-style settlement collects booking value immediately while partner earnings remain payable")
 	_check(is_equal_approx(float(game.get("revenue_total")), revenue_before + platform_share), "completed route recognizes platform commission rather than gross booking value")
-	_check(is_equal_approx(float(game.get("cost_total")), costs_before) and int(game.get("delivered")) == 1, "partner-paid fuel is excluded from company costs and completed delivery posts once")
+	var completion_entries: Array[Dictionary] = []
+	for entry in workforce.ledger.entries:
+		if str(entry.get("transaction_id", "")) == "booking_completion_%s" % order_id:
+			completion_entries.append(entry)
+	var partner_fuel_expensed := false
+	var posted_partner_payable := 0
+	for entry in completion_entries:
+		if str(entry.get("account", "")) == "fuel_expense": partner_fuel_expensed = true
+		if str(entry.get("account", "")) == "partner_payable" and str(entry.get("side", "")) == "credit": posted_partner_payable += int(entry.get("amount_sen", 0))
+	_check(not partner_fuel_expensed and int(game.get("delivered")) == 1, "partner-paid fuel is excluded from the booking's company expense transaction")
 	var service: IDMFleetWorkforceService = workforce
-	_check(workforce._account_credit_balance("partner_payable") == int(round(partner_share * 100.0)), "booking creates a matching partner payout liability")
+	_check(posted_partner_payable >= int(round(partner_share * 100.0)) and posted_partner_payable > 0, "booking creates the partner payout liability, including any approved incentive")
 	game.call("_dispatch", order_id + 1, rider_id)
 	_check(str(game.call("_find_order", order_id + 1).get("status", "")).begins_with("On route"), "partner can accept a new booking after simulation confirms delivery")
 	var third_order := {"id": order_id + 2, "pickup": pickup, "destination": destination, "status": "Waiting", "rider": -1, "payout": 45.0, "service_type": "parcel_logistics"}

@@ -19,7 +19,7 @@ func _check(condition: bool, label: String) -> void:
 
 func _test_service_quotes() -> void:
 	var ids := IDMServicePricing.service_ids()
-	_check(ids.size() == 4, "four separately priced Malaysian service categories are configured")
+	_check(ids.size() == 5, "five separately priced Malaysian service categories are configured")
 	var labels: Array[String] = []
 	var markers: Array[String] = []
 	var prices: Array[float] = []
@@ -31,10 +31,10 @@ func _test_service_quotes() -> void:
 		labels.append(IDMServicePricing.label(service_id))
 		markers.append(IDMServicePricing.marker(service_id))
 		prices.append(float(quote.get("total_rm", 0.0)))
-	_check(labels.size() == 4 and labels[0] != labels[1] and labels[1] != labels[2] and labels[2] != labels[3], "each service has a distinct customer-facing name")
-	_check(markers.size() == 4 and markers[0] != markers[1] and markers[1] != markers[2] and markers[2] != markers[3], "each service has a distinct map marker")
+	_check(_unique(labels) == 5, "each service has a distinct customer-facing name")
+	_check(_unique(markers) == 5, "each service has a distinct map marker")
 	_check(IDMServicePricing.marker("e_hailing") != "R", "passenger request marker is distinct from rider markers")
-	_check(prices[0] != prices[1] and prices[1] != prices[2] and prices[2] != prices[3], "service categories produce different automatic fares")
+	_check(prices[0] != prices[1] and prices[1] != prices[2] and prices[2] != prices[4], "parcel, food, passenger and express formulas produce different automatic fares")
 	var short_route := IDMServicePricing.quote("parcel_logistics", 1.0, 300.0)
 	var long_route := IDMServicePricing.quote("parcel_logistics", 10.0, 1200.0)
 	_check(float(long_route["total_rm"]) > float(short_route["total_rm"]), "distance and travel time increase the fare")
@@ -42,7 +42,12 @@ func _test_service_quotes() -> void:
 func _test_bounds_and_invalid_inputs() -> void:
 	var minimum := IDMServicePricing.quote("food_delivery", 0.0, 0.0)
 	var maximum := IDMServicePricing.quote("express_logistics", 500.0, 500000.0)
-	_check(is_equal_approx(float(minimum.get("total_rm", 0.0)), 5.0), "minimum fare floor applies")
+	_check(is_equal_approx(float(minimum.get("total_rm", 0.0)), 4.0), "food minimum fare floor applies")
 	_check(is_equal_approx(float(maximum.get("total_rm", 0.0)), 120.0), "maximum fare cap prevents unbounded prices")
 	_check(not IDMServicePricing.quote("unknown", 1.0, 60.0).get("ok", false), "unknown services are rejected")
 	_check(not IDMServicePricing.quote("food_delivery", -1.0, 60.0).get("ok", false), "negative route distances are rejected")
+
+func _unique(values: Array[String]) -> int:
+	var seen: Dictionary = {}
+	for value in values: seen[value] = true
+	return seen.size()

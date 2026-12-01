@@ -535,7 +535,7 @@ func set_worker_delivering(rider_id: int, delivering: bool) -> void:
 			if delivering: assigned_vehicle["status"] = "delivering"
 			elif str(assigned_vehicle.get("status","")) not in ["breakdown","maintenance"]: assigned_vehicle["status"] = "assigned"
 
-func record_completed_booking(order: Dictionary, rider: Dictionary, route_distance_km: float = -1.0, partner_distance_km: float = -1.0) -> Dictionary:
+func record_completed_booking(order: Dictionary, rider: Dictionary, route_distance_km: float = -1.0, partner_distance_km: float = -1.0, defer_customer_cash: bool = false) -> Dictionary:
 	var job_id := str(order.get("id", ""))
 	var transaction_id := "booking_completion_%s" % job_id
 	if job_id.is_empty() or ledger.transaction_is_posted(transaction_id):
@@ -571,14 +571,14 @@ func record_completed_booking(order: Dictionary, rider: Dictionary, route_distan
 		company_revenue = gross - partner_share
 		company_cost = incentive + allowance
 		partner_earnings = partner_share + incentive + allowance
-		lines.append({"account":"cash", "side":"debit", "amount_sen":gross})
+		lines.append({"account":"merchant_receivable" if defer_customer_cash else "cash", "side":"debit", "amount_sen":gross})
 		if incentive > 0:
 			lines.append({"account":"partner_incentive_expense", "side":"debit", "amount_sen":incentive})
 		if allowance > 0:
 			lines.append({"account":"partner_allowance_expense", "side":"debit", "amount_sen":allowance})
 		lines.append({"account":"partner_payable", "side":"credit", "amount_sen":partner_earnings})
 		lines.append({"account":"platform_commission_revenue", "side":"credit", "amount_sen":company_revenue})
-		cash_delta = gross
+		cash_delta = 0 if defer_customer_cash else gross
 		worker["gross_earnings_sen"] = int(worker.get("gross_earnings_sen", 0)) + partner_share
 		worker["incentive_earnings_sen"] = int(worker.get("incentive_earnings_sen", 0)) + incentive
 		worker["allowance_earnings_sen"] = int(worker.get("allowance_earnings_sen", 0)) + allowance
@@ -614,7 +614,7 @@ func record_completed_booking(order: Dictionary, rider: Dictionary, route_distan
 			employee_incentive += int(policies.get("performance_bonus_sen", 0))
 		var employee_allowance := maxi(0, int(worker.get("employee_allowance_sen", 0)))
 		company_cost = fuel_cost + employee_incentive + employee_allowance + toll_cost + parking_cost
-		lines = [{"account":"cash", "side":"debit", "amount_sen":gross}, {"account":"fuel_expense", "side":"debit", "amount_sen":fuel_cost}, {"account":"company_service_revenue", "side":"credit", "amount_sen":gross}, {"account":"cash", "side":"credit", "amount_sen":fuel_cost}]
+		lines = [{"account":"merchant_receivable" if defer_customer_cash else "cash", "side":"debit", "amount_sen":gross}, {"account":"fuel_expense", "side":"debit", "amount_sen":fuel_cost}, {"account":"company_service_revenue", "side":"credit", "amount_sen":gross}, {"account":"cash", "side":"credit", "amount_sen":fuel_cost}]
 		if employee_incentive > 0:
 			lines.append({"account":"employee_incentive_expense", "side":"debit", "amount_sen":employee_incentive})
 			lines.append({"account":"payroll_payable", "side":"credit", "amount_sen":employee_incentive})
@@ -627,7 +627,7 @@ func record_completed_booking(order: Dictionary, rider: Dictionary, route_distan
 		if parking_cost > 0:
 			lines.append({"account":"parking_expense", "side":"debit", "amount_sen":parking_cost})
 			lines.append({"account":"cash", "side":"credit", "amount_sen":parking_cost})
-		cash_delta = gross - fuel_cost - toll_cost - parking_cost
+		cash_delta = (0 if defer_customer_cash else gross) - fuel_cost - toll_cost - parking_cost
 		worker["payroll_due_sen"] = int(worker.get("payroll_due_sen", 0)) + employee_incentive + employee_allowance
 		worker["incentive_earnings_sen"] = int(worker.get("incentive_earnings_sen", 0)) + employee_incentive
 		worker["allowance_earnings_sen"] = int(worker.get("allowance_earnings_sen", 0)) + employee_allowance
@@ -662,7 +662,7 @@ func record_completed_booking(order: Dictionary, rider: Dictionary, route_distan
 	if vehicle_unavailable: worker["online"] = false
 	var partner_net := partner_earnings - partner_fuel_cost - partner_toll_cost - partner_parking_cost if str(worker.get("workforce_type", "")) == "independent_partner" else 0
 	_append_bounded(events, {"event_id":transaction_id, "type":"booking_completed", "worker_id":worker.get("id", ""), "service":route_service, "gross_sen":gross, "revenue_sen":company_revenue, "expense_sen":company_cost, "partner_earnings_sen":partner_earnings, "partner_estimated_net_sen":partner_net, "partner_estimated_fuel_sen":partner_fuel_cost, "partner_estimated_toll_sen":partner_toll_cost, "partner_estimated_parking_sen":partner_parking_cost, "distance_km":distance, "on_time":on_time, "simulation_seconds":simulation_seconds})
-	return {"ok":true, "cash_delta_sen":cash_delta, "revenue_sen":company_revenue, "expense_sen":company_cost, "partner_earnings_sen":partner_earnings, "partner_net_sen":partner_net, "partner_fuel_sen":partner_fuel_cost, "partner_toll_sen":partner_toll_cost, "partner_parking_sen":partner_parking_cost, "gross_booking_sen":gross, "workforce_type":worker["workforce_type"]}
+	return {"ok":true, "cash_delta_sen":cash_delta, "revenue_sen":company_revenue, "expense_sen":company_cost, "partner_earnings_sen":partner_earnings, "partner_net_sen":partner_net, "partner_fuel_sen":partner_fuel_cost, "partner_toll_sen":partner_toll_cost, "partner_parking_sen":partner_parking_cost, "gross_booking_sen":gross, "workforce_type":worker["workforce_type"], "deferred_customer_cash":defer_customer_cash}
 
 func record_offer(rider_id: int, accepted: bool) -> void:
 	var worker := _worker_for_rider(rider_id)
@@ -1316,7 +1316,7 @@ func income_statement() -> Dictionary:
 			expense += amount if side == "debit" else -amount
 	var gross_booking_value := 0
 	for entry in ledger.entries:
-		if str(entry.get("source_id", "")) == "booking" and str(entry.get("account", "")) == "cash" and str(entry.get("side", "")) == "debit": gross_booking_value += int(entry.get("amount_sen", 0))
+		if str(entry.get("source_id", "")) == "booking" and str(entry.get("account", "")) in ["cash", "merchant_receivable"] and str(entry.get("side", "")) == "debit": gross_booking_value += int(entry.get("amount_sen", 0))
 	return {"revenue_sen":revenue, "expense_sen":expense, "net_profit_sen":revenue-expense, "gross_booking_value_sen":gross_booking_value, "partner_payout_sen":_account_credit_balance("partner_payable"), "operating_expenses_sen":expense}
 
 func income_statement_for_period(period_seconds: float = 0.0) -> Dictionary:
@@ -1333,8 +1333,29 @@ func income_statement_for_period(period_seconds: float = 0.0) -> Dictionary:
 			revenue += amount if side == "credit" else -amount
 		elif account.ends_with("expense") or account.ends_with("_loss") or account in ["fuel_expense", "office_rent", "platform_infrastructure", "insurance", "road_tax", "financing_interest", "vehicle_lease_expense", "vehicle_depreciation"]:
 			expenses += amount if side == "debit" else -amount
-		if str(entry.get("source_id", "")) == "booking" and account == "cash" and side == "debit": gross_booking_value += amount
+		if str(entry.get("source_id", "")) == "booking" and account in ["cash", "merchant_receivable"] and side == "debit": gross_booking_value += amount
 	return {"period_start_seconds":cutoff, "period_end_seconds":simulation_seconds, "revenue_sen":revenue, "expense_sen":expenses, "net_profit_sen":revenue-expenses, "gross_booking_value_sen":gross_booking_value}
+
+func settle_merchant_receivable(booking_id: int, amount_sen: int, due_seconds: float, cash_limit_sen: int = -1) -> Dictionary:
+	var transaction_id := "merchant_settlement_%d" % booking_id
+	if booking_id < 0 or amount_sen <= 0 or ledger.transaction_is_posted(transaction_id):
+		return {"ok":false,"error":"duplicate_or_invalid_settlement"}
+	if simulation_seconds + 0.0001 < due_seconds:
+		return {"ok":false,"error":"not_yet_due","due_seconds":due_seconds}
+	return _post_cash_transaction(transaction_id,"merchant_receivable_settlement",[
+		{"account":"cash","side":"debit","amount_sen":amount_sen},
+		{"account":"merchant_receivable","side":"credit","amount_sen":amount_sen},
+	],amount_sen)
+
+func pay_service_activation(service_id: String, amount_sen: int, cash_limit_sen: int = -1) -> Dictionary:
+	if service_id.is_empty() or amount_sen < 0: return {"ok":false,"error":"invalid_service_activation"}
+	if amount_sen == 0: return {"ok":true,"cash_delta_sen":0}
+	var available := cash_sen if cash_limit_sen < 0 else mini(cash_sen, cash_limit_sen)
+	if available < amount_sen: return {"ok":false,"error":"insufficient_funds","required_sen":amount_sen,"available_sen":available}
+	return _post_cash_transaction("service_activation_%s" % service_id,"service_activation",[
+		{"account":"service_activation_expense","side":"debit","amount_sen":amount_sen},
+		{"account":"cash","side":"credit","amount_sen":amount_sen},
+	],-amount_sen)
 
 func transaction_history(limit: int = 20, before_index: int = -1) -> Array[Dictionary]:
 	var end_index := ledger.entries.size() if before_index < 0 else clampi(before_index, 0, ledger.entries.size())
@@ -1386,7 +1407,7 @@ func transaction_history_page(limit: int = 8, page: int = 0) -> Dictionary:
 	return {"items":transactions,"page":page_index,"page_size":page_size,"transaction_count":seen.size(),"page_count":maxi(1,int(ceil(float(seen.size())/float(page_size))))}
 
 func balance_sheet() -> Dictionary:
-	var assets := max_i(0, ledger.account_balance_sen("cash")) + max_i(0, ledger.account_balance_sen("prepaid_recruitment_asset"))
+	var assets := max_i(0, ledger.account_balance_sen("cash")) + max_i(0, ledger.account_balance_sen("prepaid_recruitment_asset")) + _account_debit_balance("merchant_receivable")
 	var vehicle_assets := 0
 	for vehicle in vehicles:
 		if str(vehicle.get("ownership", "")) in ["company_owned", "disposed"]:
@@ -1485,6 +1506,13 @@ func upcoming_expenses() -> Array[Dictionary]:
 		elif int(vehicle.get("lease_monthly_sen", 0)) > 0 and float(vehicle.get("lease_end_seconds", 0.0)) > simulation_seconds:
 			result.append({"id":"forecast:lease:%s" % vehicle["id"], "account":"vehicle_lease_expense", "amount_sen":int(vehicle["lease_monthly_sen"]), "due_seconds":next_month_seconds, "status":"forecast"})
 	return result
+
+func _account_debit_balance(account: String) -> int:
+	var amount := 0
+	for entry in ledger.entries:
+		if str(entry.get("account", "")) != account: continue
+		amount += int(entry.get("amount_sen", 0)) if str(entry.get("side", "")) == "debit" else -int(entry.get("amount_sen", 0))
+	return maxi(0, amount)
 
 func _account_credit_balance(account: String) -> int:
 	var amount := 0

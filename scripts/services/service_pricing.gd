@@ -1,50 +1,33 @@
 extends RefCounted
 class_name IDMServicePricing
 
-## Transparent, configurable gameplay estimates. These are simulation values,
-## not official rates or representations of any real Malaysian platform.
-const RATES := {
-	"food_delivery": {"label": "Food delivery", "marker": "F", "base_rm": 4.50, "per_km_rm": 1.35, "per_minute_rm": 0.12, "minimum_rm": 5.00, "maximum_rm": 65.00},
-	"parcel_logistics": {"label": "Parcel logistics", "marker": "P", "base_rm": 5.00, "per_km_rm": 1.05, "per_minute_rm": 0.10, "minimum_rm": 5.00, "maximum_rm": 85.00},
-	"e_hailing": {"label": "Passenger e-hailing", "marker": "H", "base_rm": 3.50, "per_km_rm": 1.55, "per_minute_rm": 0.16, "minimum_rm": 5.00, "maximum_rm": 100.00},
-	"express_logistics": {"label": "Same-day express", "marker": "X", "base_rm": 8.00, "per_km_rm": 1.45, "per_minute_rm": 0.13, "minimum_rm": 8.00, "maximum_rm": 120.00},
-}
-
+## Compatibility facade for older Phase 1/2 callers. Authoritative defaults
+## and formulas live in IDMServiceExpansionConfig and
+## IDMServiceManagementService. Values are simulated assumptions, not current
+## market quotations or real-company rates.
 static func service_ids() -> Array[String]:
 	var result: Array[String] = []
-	for service_id in RATES:
-		result.append(service_id)
+	for service_id in IDMServiceExpansionConfig.SERVICE_IDS: result.append(str(service_id))
 	return result
 
 static func label(service_id: String) -> String:
-	return str(RATES.get(service_id, RATES["parcel_logistics"]).get("label", "Parcel logistics"))
+	return str(IDMServiceExpansionConfig.SERVICES.get(service_id, IDMServiceExpansionConfig.SERVICES["parcel_logistics"]).get("label", "Parcel delivery"))
 
 static func marker(service_id: String) -> String:
-	return str(RATES.get(service_id, RATES["parcel_logistics"]).get("marker", "P"))
+	return str(IDMServiceExpansionConfig.SERVICES.get(service_id, IDMServiceExpansionConfig.SERVICES["parcel_logistics"]).get("marker", "P"))
 
 static func short_label(service_id: String) -> String:
-	return str({
-		"food_delivery": "FOOD",
-		"parcel_logistics": "PARCEL",
-		"e_hailing": "E-HAIL",
-		"express_logistics": "EXPRESS",
-	}.get(service_id, "PARCEL"))
+	return str({"food_delivery":"FOOD","parcel_logistics":"PARCEL","e_hailing":"PASSENGER","merchant_delivery":"MERCHANT","express_logistics":"EXPRESS"}.get(service_id,"PARCEL"))
 
 static func quote(service_id: String, distance_km: float, travel_seconds: float) -> Dictionary:
-	if not RATES.has(service_id) or not is_finite(distance_km) or not is_finite(travel_seconds) or distance_km < 0.0 or travel_seconds < 0.0:
-		return {"ok": false, "error": "Invalid service or route estimate"}
-	var rates: Dictionary = RATES[service_id]
-	var base := float(rates["base_rm"])
-	var distance := distance_km * float(rates["per_km_rm"])
-	var time := travel_seconds / 60.0 * float(rates["per_minute_rm"])
-	var total := clampf(base + distance + time, float(rates["minimum_rm"]), float(rates["maximum_rm"]))
-	return {
-		"ok": true,
-		"service_id": service_id,
-		"currency": "RM",
-		"base_rm": base,
-		"distance_rm": distance,
-		"time_rm": time,
-		"total_rm": snappedf(total, 0.01),
-		"assumption": "simulated estimate",
-	}
+	if not IDMServiceExpansionConfig.SERVICES.has(service_id) or not is_finite(distance_km) or not is_finite(travel_seconds) or distance_km < 0.0 or travel_seconds < 0.0:
+		return {"ok":false,"error":"Invalid service or route estimate"}
+	var pricing := IDMServiceManagementService.new()
+	pricing.begin_new_session("parcel_logistics", 1)
+	var result := pricing.quote(service_id, distance_km, travel_seconds / 60.0)
+	result["assumption"] = "simulated estimate"
+	result["base_rm"] = float(result.get("base_fare_sen",0)) / 100.0
+	result["distance_rm"] = float(result.get("distance_sen",0)) / 100.0
+	result["time_rm"] = float(result.get("duration_sen",0)) / 100.0
+	result["total_rm"] = float(result.get("fare_sen",0)) / 100.0
+	return result
