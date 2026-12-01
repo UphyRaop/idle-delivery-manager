@@ -6,7 +6,7 @@ class_name IDMLedgerService
 var entries: Array[Dictionary] = []
 var transaction_ids: Dictionary = {}
 
-func post_transaction(transaction_id: String, company_id: String, source_id: String, lines: Array[Dictionary]) -> bool:
+func post_transaction(transaction_id: String, company_id: String, source_id: String, lines: Array[Dictionary], simulation_seconds: float = 0.0) -> bool:
 	if transaction_id.is_empty() or company_id.is_empty() or source_id.is_empty():
 		return false
 	if transaction_ids.has(transaction_id) or lines.size() < 2:
@@ -36,6 +36,7 @@ func post_transaction(transaction_id: String, company_id: String, source_id: Str
 			"side": str(line["side"]),
 			"amount_sen": int(line["amount_sen"]),
 			"category": str(line.get("category", "")),
+			"simulation_seconds": maxf(0.0, simulation_seconds),
 		})
 	transaction_ids[transaction_id] = true
 	return true

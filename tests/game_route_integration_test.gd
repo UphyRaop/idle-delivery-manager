@@ -23,6 +23,10 @@ func _run() -> void:
 	game.set("save_path", "user://delivery_ops_session_m3_route_integration_test.json")
 	game.call("_new_game")
 	game.call("_continue_game")
+	var workforce: IDMFleetWorkforceService = game.get("fleet_workforce")
+	# New games intentionally use a time-derived seed. Pin it here so offers in
+	# this simulation test are repeatable across CI runs and local sessions.
+	workforce.rng.seed = 1
 	var riders: Array[Dictionary] = game.get("riders")
 	if riders.is_empty():
 		_check(false, "new game creates starting delivery partners")
@@ -43,6 +47,12 @@ func _run() -> void:
 	riders[0]["position"] = pickup
 	riders[0]["status"] = "ready"
 	riders[0]["order_id"] = -1
+	var first_worker := workforce.worker_by_id(str(workforce.rider_worker_index.get(int(riders[0].get("id", -1)), "")))
+	first_worker["reliability"] = 100.0
+	first_worker["satisfaction"] = 100.0
+	first_worker["vehicle_condition"] = 100.0
+	first_worker["breakdown_hazard"] = 0.0
+	first_worker["breakdown_hazard_threshold"] = INF
 	game.set("riders", riders)
 	var order_id := 424242
 	var orders: Array[Dictionary] = [{
@@ -94,7 +104,7 @@ func _run() -> void:
 	_check(is_equal_approx(float(game.get("cash")), cash_before + float(order["payout"])), "agency-style settlement collects booking value immediately while partner earnings remain payable")
 	_check(is_equal_approx(float(game.get("revenue_total")), revenue_before + platform_share), "completed route recognizes platform commission rather than gross booking value")
 	_check(is_equal_approx(float(game.get("cost_total")), costs_before) and int(game.get("delivered")) == 1, "partner-paid fuel is excluded from company costs and completed delivery posts once")
-	var workforce: IDMFleetWorkforceService = game.get("fleet_workforce")
+	var service: IDMFleetWorkforceService = workforce
 	_check(workforce._account_credit_balance("partner_payable") == int(round(partner_share * 100.0)), "booking creates a matching partner payout liability")
 	game.call("_dispatch", order_id + 1, rider_id)
 	_check(str(game.call("_find_order", order_id + 1).get("status", "")).begins_with("On route"), "partner can accept a new booking after simulation confirms delivery")
@@ -118,7 +128,72 @@ func _run() -> void:
 	var manually_selected_id := int(map_candidates[-1].get("rider_id", -1)) if map_candidates.size() > 1 else -1
 	game.set("selected_dispatch_partner_id", manually_selected_id)
 	game.call("_dispatch", order_id + 2)
-	_check(manually_selected_id >= 0 and int(game.call("_find_order", order_id + 2).get("rider", -1)) == manually_selected_id, "map-selected eligible partner is honored by the shared dispatch path")
+	var manual_offer_worker: Dictionary = service.worker_by_id(str(service.rider_worker_index.get(manually_selected_id,"")))
+	var manual_dispatch_order: Dictionary = game.call("_find_order",order_id+2)
+	var manual_dispatch_valid := manually_selected_id >= 0 and (int(manual_dispatch_order.get("rider",-1)) == manually_selected_id if str(manual_offer_worker.get("last_offer_result","")) == "accepted" else (str(manual_dispatch_order.get("status","")) == "Waiting" or int(manual_dispatch_order.get("rider",-1)) != manually_selected_id))
+	_check(manual_dispatch_valid,"manual partner preference is honored on acceptance and declined offers reassign safely")
+	var recovery_candidate := service.generate_candidate("independent_partner",["parcel_logistics"],"motorcycle")
+	var recovery_hire := service.accept_candidate(str(recovery_candidate.candidate.id),service.cash_sen)
+	var live_riders: Array[Dictionary] = game.get("riders")
+	var replacement_id := int(live_riders.back().get("id",0))+1
+	service.link_worker_to_rider(str(recovery_hire.worker.id),replacement_id)
+	var replacement_rider := {"id":replacement_id,"status":"ready","order_id":-1,"remaining":0.0,"position":pickup,"vehicle_type":"motorcycle","capacity":8.0,"service_eligibility":["parcel_logistics"],"workforce_type":"independent_partner"}
+	live_riders.append(replacement_rider)
+	var failing_candidate := service.generate_candidate("independent_partner",["parcel_logistics"],"motorcycle")
+	var failing_hire := service.accept_candidate(str(failing_candidate.candidate.id),service.cash_sen)
+	var failing_rider_id := replacement_id+1
+	service.link_worker_to_rider(str(failing_hire.worker.id),failing_rider_id)
+	live_riders.append({"id":failing_rider_id,"status":"ready","order_id":-1,"remaining":0.0,"position":pickup,"vehicle_type":"motorcycle","capacity":8.0,"service_eligibility":["parcel_logistics"],"workforce_type":"independent_partner"})
+	game.set("riders",live_riders)
+	var recovery_order_id := order_id+3
+	var recovery_order := {"id":recovery_order_id,"pickup":pickup,"destination":destination,"status":"Waiting","rider":-1,"payout":55.0,"service_type":"parcel_logistics"}
+	var live_orders: Array[Dictionary] = game.get("orders")
+	live_orders.append(recovery_order)
+	game.set("orders",live_orders)
+	# Fix the offer outcome independently of candidate generation, which itself
+	# consumes random values for profile attributes.
+	service.rng.seed = 1
+	var failing_worker: Dictionary = service.worker_by_id(str(service.rider_worker_index.get(failing_rider_id,"")))
+	game.call("_dispatch",recovery_order_id,failing_rider_id)
+	for _frame in 100:
+		if str(game.call("_find_order",recovery_order_id).get("status","")) == "On route to delivery": break
+		game.call("_process",0.1)
+	# The failure must happen after pickup so cargo interruption is exercised.
+	# Fix the random offer state so this test deterministically accepts the
+	# replacement partner instead of intermittently exercising offer rejection.
+	var replacement_worker: Dictionary = service.worker_by_id(str(service.rider_worker_index.get(replacement_id,"")))
+	replacement_worker["reliability"] = 100.0
+	replacement_worker["satisfaction"] = 100.0
+	service.rng.seed = 1
+	failing_worker["vehicle_condition"] = 0.0
+	failing_worker["breakdown_hazard_threshold"] = 0.0
+	for _frame in 100:
+		if str(game.call("_find_order",recovery_order_id).get("status","")) == "Interrupted": break
+		game.call("_process",0.1)
+	var interrupted: Dictionary = game.call("_find_order",recovery_order_id)
+	_check(str(interrupted.get("status","")) == "Interrupted" and bool(interrupted.get("cargo_on_board",false)),"post-pickup breakdown preserves an interrupted booking with cargo on board")
+	var cargo_location: Vector2 = interrupted.get("interrupted_position",Vector2(-1,-1))
+	_check(cargo_location.x >= 0.0 and cargo_location != destination and int(interrupted.get("rider",-1)) == -1,"interrupted cargo remains at the recorded road coordinate without a stale assignment")
+	var recovery_save: Dictionary = game.call("_build_save_payload")
+	var saved_recovery_order: Dictionary = (recovery_save.get("orders",[]) as Array).filter(func(item: Dictionary) -> bool: return int(item.get("id",-1)) == recovery_order_id)[0]
+	_check(str(saved_recovery_order.get("status","")) == "Interrupted" and saved_recovery_order.get("interrupted_position",Vector2.ZERO) == cargo_location,"save payload preserves interrupted cargo coordinates")
+	var resumed_candidates: Array = game.call("_eligible_partner_candidates",interrupted)
+	var saved_route_package: Dictionary = interrupted.get("interrupted_route_resume", {})
+	_check(not resumed_candidates.is_empty() and not saved_route_package.is_empty() and saved_route_package.get("dropoff_route", {}).get("ok", false),"saved road segment provides an eligible replacement route to the interrupted cargo")
+	game.call("_dispatch",recovery_order_id)
+	var resumed_order: Dictionary = game.call("_find_order",recovery_order_id)
+	var resumed_partner_id := int(resumed_order.get("rider",-1))
+	_check(str(resumed_order.get("status","")) == "On route to delivery" and resumed_partner_id >= 0,"eligible replacement partner is routed from the cargo location toward its destination")
+	for _frame in 1000:
+		if str(game.call("_find_order",recovery_order_id).get("status","")) == "Delivered": break
+		game.call("_process",0.1)
+	_check(str(game.call("_find_order",recovery_order_id).get("status","")) == "Delivered","replacement partner completes the road-routed delivery")
+	var recovered_cash_delta := 0
+	for journal_line in service.ledger.entries:
+		if str(journal_line.get("transaction_id", "")) == "booking_completion_%d" % recovery_order_id and str(journal_line.get("account", "")) == "cash":
+			recovered_cash_delta += int(journal_line.get("amount_sen", 0)) * (1 if str(journal_line.get("side", "")) == "debit" else -1)
+	_check(recovered_cash_delta == 5500 and service.ledger.transaction_is_posted("booking_completion_%d" % recovery_order_id),"recovered booking posts its customer payment exactly once")
+	_check(service.balance_sheet().balanced and service.cash_flow_statement().reconciled,"financial statements remain reconciled after breakdown recovery")
 	var test_path := "user://delivery_ops_session_m3_route_integration_test.json"
 	if FileAccess.file_exists(test_path):
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(test_path))

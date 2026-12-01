@@ -20,11 +20,14 @@ func _initialize() -> void:
 	service.advance_simulation(3600.0, [])
 	_check(service.worker_by_id(str(hired.worker.id)).status == "available" and service.is_worker_dispatch_available(2), "partner returns to prior online state after scheduled break")
 	var campaign_result := service.launch_recruitment_campaign("independent_partner", ["parcel_logistics"], 25000, "motorcycle")
-	_check(campaign_result.ok, "partner recruitment campaign starts within its advertising budget")
+	var campaign_cash_after_reserve := service.cash_sen
+	_check(campaign_result.ok and service.balance_sheet().balanced and service.balance_sheet().assets_sen > service.balance_sheet().cash_sen, "campaign budget is reserved as a prepaid asset without immediate advertising expense")
 	service.advance_simulation(6.0*3600.0, [])
 	var campaign_record: Dictionary = service.campaigns.back()
-	_check(int(campaign_record.candidate_count) == 1 and service.candidates.any(func(item: Dictionary) -> bool: return str(item.get("source", "")) == str(campaign_record.id)), "campaign generates a recruit candidate on simulation time")
+	_check(int(campaign_record.candidate_count) == 1 and service.candidates.any(func(item: Dictionary) -> bool: return str(item.get("source", "")) == str(campaign_record.id)) and int(campaign_record.remaining_sen) == 20000, "campaign generates a recruit candidate and recognizes one advertising increment on simulation time")
+	_check(service.balance_sheet().balanced and service.income_statement().expense_sen >= 5000, "campaign ad spend reconciles while the unspent budget remains an asset")
 	_check(service.cancel_recruitment_campaign(str(campaign_record.id)), "active recruitment campaign can be cancelled")
+	_check(service.cash_sen == campaign_cash_after_reserve + 20000 and int(campaign_record.remaining_sen) == 0 and service.balance_sheet().balanced, "campaign cancellation refunds only the unused reserved budget")
 	service.advance_simulation(12.0*3600.0, [])
 	_check(int(campaign_record.candidate_count) == 1, "cancelled campaign stops generating candidates")
 	var employee_candidate := service.generate_candidate("employee", ["parcel_logistics"], "motorcycle")
@@ -99,10 +102,17 @@ func _initialize() -> void:
 	_check(financed.get("ok",false) and int(service.vehicle_by_id(str(financed.get("vehicle",{}).get("id",""))).get("loan_principal_sen",0)) < int(financed.get("vehicle",{}).get("loan_original_principal_sen",0)), "financing principal decreases after scheduled settlement")
 	_check(service.cash_flow_statement().reconciled and service.balance_sheet().balanced, "monthly settlements preserve cash and balance-sheet reconciliation")
 	_check(service.cash_flow_statement().financing_sen < 0, "scheduled vehicle principal is classified as financing cash flow")
+	var latest_transactions := service.transaction_history_page(8,0)
+	var older_transactions := service.transaction_history_page(8,1)
+	_check(latest_transactions.items.size() == 8 and older_transactions.items.size() > 0 and latest_transactions.items[0].transaction_id != older_transactions.items[0].transaction_id,"transaction history paginates journal entries by grouped transaction")
 	var lease := service.purchase_company_vehicle("van","lease",false,service.cash_sen)
 	_check(lease.ok and lease.vehicle.ownership == "leased" and lease.vehicle.asset_value_sen == 0, "leased vehicles are not recorded as purchased assets")
 	var lease_asset_count: int = int(service.balance_sheet().vehicles_sen)
 	_check(lease_asset_count < service.balance_sheet().assets_sen, "lease deposit is the only leased-vehicle balance-sheet asset")
+	service.vehicle_by_id(str(lease.vehicle.id)).lease_end_seconds = service.simulation_seconds + 3600.0
+	service.advance_simulation(7200.0, [])
+	var expired_lease_vehicle: Dictionary = service.vehicle_by_id(str(lease.vehicle.id))
+	_check(expired_lease_vehicle.status == "lease_expired" and int(expired_lease_vehicle.lease_deposit_sen) == 0 and service.balance_sheet().balanced, "lease expiration disables the vehicle, refunds deposit and preserves reconciliation")
 	var used_vehicle := service.purchase_company_vehicle("car","cash",true,service.cash_sen)
 	_check(used_vehicle.ok and int(used_vehicle.vehicle.purchase_price_sen) == 864000, "used vehicle purchase applies the configured discount and capitalizes the vehicle")
 	var resale := service.resell_company_vehicle(str(used_vehicle.vehicle.id),service.cash_sen)
@@ -127,6 +137,16 @@ func _initialize() -> void:
 	var legacy := IDMFleetWorkforceService.new()
 	_check(not legacy.restore_or_migrate({}, [{"id":7,"status":"ready","position":Vector2(0.2,0.3)}], 500.0), "legacy save gets additive workforce migration")
 	_check(legacy.workers.size() == 1 and legacy.vehicles.is_empty() and legacy.cash_sen == 50000, "legacy migration preserves cash without inventing assets")
+	var old_campaign_journal: Array[Dictionary] = [
+		{"transaction_id":"legacy_opening","company_id":"idm_platform","source_id":"legacy_save","account":"cash","side":"debit","amount_sen":100000,"simulation_seconds":0.0},
+		{"transaction_id":"legacy_opening","company_id":"idm_platform","source_id":"legacy_save","account":"opening_equity","side":"credit","amount_sen":100000,"simulation_seconds":0.0},
+		{"transaction_id":"campaign_old","company_id":"idm_platform","source_id":"recruitment","account":"recruitment_advertising_expense","side":"debit","amount_sen":25000,"simulation_seconds":0.0},
+		{"transaction_id":"campaign_old","company_id":"idm_platform","source_id":"recruitment","account":"cash","side":"credit","amount_sen":25000,"simulation_seconds":0.0},
+	]
+	var old_campaign_payload := {"schema_version":1,"cash_sen":75000,"simulation_seconds":1000.0,"campaigns":[{"id":"campaign_legacy","status":"active","budget_sen":25000,"remaining_sen":20000,"workforce_type":"independent_partner","service_eligibility":["parcel_logistics"],"vehicle_type":"motorcycle"}],"ledger_entries":old_campaign_journal,"recruitment_budget_spent_sen":25000}
+	var migrated_campaign := IDMFleetWorkforceService.new()
+	_check(migrated_campaign.restore_or_migrate(old_campaign_payload,[],750.0,11) and migrated_campaign.balance_sheet().balanced and migrated_campaign.balance_sheet().prepaid_recruitment_sen == 20000 and migrated_campaign.recruitment_budget_spent_sen == 5000,"schema 1 active campaign migrates its unused budget into prepaid advertising")
+	_check(migrated_campaign.cancel_recruitment_campaign("campaign_legacy") and migrated_campaign.cash_sen == 95000 and migrated_campaign.balance_sheet().balanced,"migrated campaign cancellation refunds the reserved remainder exactly once")
 	var termination := service.apply_performance_action(str(employee_hire.worker.id), "terminate")
 	_check(termination.ok and service.worker_by_id(str(employee_hire.worker.id)).employment_status == "terminated", "termination ends employee availability")
 	_check(service.vehicle_by_id(str(cash_purchase.vehicle.id)).status == "available" and service.vehicle_by_id(str(cash_purchase.vehicle.id)).assigned_worker_id.is_empty(), "termination releases company vehicle inventory")
@@ -140,6 +160,83 @@ func _initialize() -> void:
 	low_cash.begin_new_session([],1.0,15)
 	var low_cash_candidate := low_cash.generate_candidate("independent_partner",["parcel_logistics"])
 	_check(low_cash_candidate.ok and not low_cash.accept_candidate(str(low_cash_candidate.candidate.id),low_cash.cash_sen).ok and low_cash.workers.is_empty(), "recruitment rejects candidates when company cash cannot cover onboarding")
+	var breakdown_service := IDMFleetWorkforceService.new()
+	breakdown_service.begin_new_session([{"id":77,"status":"ready","vehicle_type":"motorcycle","capacity":8.0}],10000.0,91)
+	var breakdown_worker := breakdown_service.worker_by_id("worker_000001")
+	breakdown_worker["vehicle_condition"] = 0.0001
+	breakdown_service.set_worker_delivering(77,true)
+	var cash_before_partner_repair := breakdown_service.cash_sen
+	var partner_breakdown := breakdown_service.record_distance(77,1.0)
+	_check(partner_breakdown and breakdown_worker.status == "maintenance" and float(breakdown_worker.vehicle_condition) == 0.0,"independent partner vehicle breakdown disables the partner at zero condition")
+	_check(int(breakdown_worker.partner_personal_maintenance_spend_sen)>0 and breakdown_service.cash_sen==cash_before_partner_repair,"partner breakdown repair is paid personally without a company cash debit")
+	breakdown_service.advance_simulation(8.0*3600.0,[])
+	_check(breakdown_worker.status=="available" and float(breakdown_worker.vehicle_condition)==100.0,"partner vehicle repair restores condition and prior online availability")
+	var risk_service := IDMFleetWorkforceService.new()
+	risk_service.begin_new_session([{"id":78,"status":"ready","vehicle_type":"motorcycle","capacity":8.0}],10000.0,92)
+	var risk_worker := risk_service.worker_by_id("worker_000001")
+	risk_worker["vehicle_condition"] = 50.0
+	risk_worker["breakdown_hazard_threshold"] = 0.0001
+	risk_service.set_worker_delivering(78,true)
+	_check(risk_service.record_distance(78,1.0) and risk_worker.status == "maintenance","degraded condition can trigger a condition-dependent breakdown before zero condition")
+	var self_service := IDMFleetWorkforceService.new()
+	self_service.begin_new_session([{"id":79,"status":"ready","vehicle_type":"motorcycle","capacity":8.0}],10000.0,93)
+	var self_worker := self_service.worker_by_id("worker_000001")
+	self_worker["vehicle_condition"] = 70.0
+	var platform_cash_before_self_service := self_service.cash_sen
+	var personal_service := self_service.start_partner_vehicle_maintenance(str(self_worker.id),"routine")
+	_check(personal_service.ok and self_worker.status == "maintenance" and self_service.cash_sen == platform_cash_before_self_service,"partner self-service reserves partner availability without charging company cash")
+	self_service.advance_simulation(3.0*3600.0,[])
+	_check(self_worker.status == "available" and float(self_worker.vehicle_condition) == 85.0,"partner self-service completes with approved condition restoration")
+	var compensation_service := IDMFleetWorkforceService.new()
+	compensation_service.begin_new_session([{"id":80,"status":"ready","vehicle_type":"motorcycle","capacity":8.0}],10000.0,94)
+	var compensation_worker := compensation_service.worker_by_id("worker_000001")
+	var compensation_change := compensation_service.set_worker_compensation(str(compensation_worker.id),7000,250)
+	var compensation_booking := compensation_service.record_completed_booking({"id":904,"payout":100.0,"customer_rating":4.0,"delivered_on_time":true},{"id":80,"vehicle_type":"motorcycle"},10.0)
+	_check(compensation_change.ok and compensation_booking.ok and compensation_booking.revenue_sen == 3000 and compensation_booking.partner_earnings_sen == 7250,"effective partner share and per-job allowance settle once")
+	_check(compensation_service.ledger.journal_is_balanced() and compensation_service.balance_sheet().balanced and compensation_service.compensation_history.size() == 1,"compensation override is auditable and keeps statements balanced")
+	var period_report := compensation_service.income_statement_for_period(86400.0)
+	_check(int(period_report.gross_booking_value_sen) == 10000 and compensation_service.cash_flow_for_period(86400.0).reconciled,"period financial reports include booking and reconcile cash movement")
+	var partner_toll_service := IDMFleetWorkforceService.new()
+	partner_toll_service.begin_new_session([{"id":82,"status":"ready","vehicle_type":"car","capacity":4.0}],10000.0,96)
+	var partner_toll_booking := partner_toll_service.record_completed_booking({"id":905,"payout":100.0,"customer_rating":4.0,"delivered_on_time":true},{"id":82,"vehicle_type":"car"},20.0)
+	_check(int(partner_toll_booking.partner_toll_sen) == 160 and int(partner_toll_booking.partner_parking_sen) == 150,"partner vehicle uses configurable simulated toll and parking estimates")
+	_check(partner_toll_service.ledger.account_balance_sen("toll_expense") == 0 and partner_toll_service.ledger.account_balance_sen("parking_expense") == 0 and int(partner_toll_booking.expense_sen) == 0,"partner-paid toll and parking are excluded from company expenses")
+	var employee_cost_service := IDMFleetWorkforceService.new()
+	employee_cost_service.begin_new_session([],100000.0,97)
+	var employee_cost_candidate := employee_cost_service.generate_candidate("employee",["parcel_logistics"],"car")
+	var employee_cost_hire := employee_cost_service.accept_candidate(str(employee_cost_candidate.candidate.id),employee_cost_service.cash_sen)
+	var employee_car := employee_cost_service.purchase_company_vehicle("car","cash",false,employee_cost_service.cash_sen)
+	employee_cost_service.assign_company_vehicle(str(employee_cost_hire.worker.id),str(employee_car.vehicle.id),83)
+	var employee_cost_booking := employee_cost_service.record_completed_booking({"id":906,"payout":100.0,"customer_rating":4.0,"delivered_on_time":true},{"id":83,"vehicle_type":"car"},20.0)
+	_check(employee_cost_booking.ok and int(employee_cost_booking.expense_sen) > 346 and employee_cost_service.ledger.entries.any(func(entry: Dictionary) -> bool: return str(entry.get("account","")) == "toll_expense"),"company employee booking posts simulated toll and parking as operating expenses")
+	_check(employee_cost_service.ledger.journal_is_balanced() and employee_cost_service.balance_sheet().balanced,"fuel toll and parking cost entries reconcile")
+	var history_save := compensation_service.to_save()
+	var history_restore := IDMFleetWorkforceService.new()
+	_check(history_restore.restore_or_migrate(history_save,[],float(compensation_service.cash_sen)/100.0,94) and history_restore.compensation_history.size() == 1,"compensation history and migration state survive save restoration")
+	var daily_service := IDMFleetWorkforceService.new()
+	daily_service.begin_new_session([{"id":81,"status":"ready","vehicle_type":"motorcycle","capacity":8.0}],10000.0,95)
+	daily_service.worker_by_id("worker_000001")["satisfaction"] = 20.0
+	daily_service.advance_simulation(86400.0,[])
+	_check(not daily_service.performance_history.is_empty() and daily_service.performance_history.back().has("on_time_rate"),"daily performance snapshots handle zero-activity periods")
+	_check(daily_service.worker_by_id("worker_000001").retention_alert_active,"low satisfaction creates a retention alert")
+	var daily_save := daily_service.to_save()
+	var daily_restore := IDMFleetWorkforceService.new()
+	daily_restore.restore_or_migrate(daily_save,[],float(daily_service.cash_sen)/100.0,95)
+	_check(not daily_restore.performance_history.is_empty() and daily_restore.to_save().has("rng_state"),"performance history and deterministic random state persist")
+	var observed_accept := false
+	var observed_decline := false
+	for offer_seed in range(1,30):
+		var offer_service := IDMFleetWorkforceService.new()
+		offer_service.begin_new_session([{"id":offer_seed,"status":"ready","vehicle_type":"motorcycle","capacity":8.0}],1000.0,offer_seed)
+		var offer_worker := offer_service.worker_by_id("worker_000001")
+		offer_worker["reliability"] = 0.0
+		offer_worker["satisfaction"] = 0.0
+		var offer_result := offer_service.resolve_booking_offer(offer_seed,offer_seed,1000.0)
+		observed_accept = observed_accept or bool(offer_result.get("accepted",false))
+		observed_decline = observed_decline or not bool(offer_result.get("accepted",false))
+		_check(int(offer_worker.get("offered_jobs",0)) == 1 and int(offer_worker.get("accepted_offers",0)) == (1 if offer_result.get("accepted",false) else 0),"partner offer outcome records one offer and only an accepted offer counts")
+		if observed_accept and observed_decline: break
+	_check(observed_accept and observed_decline,"partner acceptance and rejection outcomes are both reachable")
 	print("FLEET WORKFORCE: %d passed, %d failed" % [passed, failed])
 	quit(1 if failed else 0)
 
