@@ -67,6 +67,32 @@ func _run() -> void:
 		game.call("_set_operations_section", "Performance")
 		game.call("_change_performance_page", 1)
 		_check(int(game.get("performance_page")) == 1, "performance ranking pagination advances at %dx%d" % [size.x,size.y])
+	game.call("_set_operations_section", "Overview")
+	root.size = Vector2i(390, 844)
+	game.call("_layout_ui")
+	await process_frame
+	await process_frame
+	var visible_metric_heading := false
+	var visible_status_heading := false
+	var visible_status_value := false
+	for child in (game.get("order_list") as Control).find_children("*", "Label", true, false):
+		if child is Label and child.text == "WORKFORCE": visible_metric_heading = child.size.y >= 16
+		if child is Label and child.text == "Operational status": visible_status_heading = child.size.y >= 16
+		if child is Label and child.text == "Completed deliveries":
+			for sibling in child.get_parent().get_children():
+				if sibling is Label and sibling.text == "0" and sibling.size.x >= 20: visible_status_value = true
+	_check(visible_metric_heading, "KPI captions receive a readable rendered line height in nested cards")
+	_check(visible_status_heading, "Management card headings remain visible in the Web layout")
+	_check(visible_status_value, "Management card KPI values retain visible width instead of truncating")
+	game.call("_set_operations_section", "Performance")
+	await process_frame
+	var performance_metric_has_room := false
+	for child in (game.get("order_list") as Control).find_children("*", "Label", true, false):
+		if child is Label and child.text == "ON-TIME RATE":
+			var metric_stack := child.get_parent() as Control
+			var metric_panel := metric_stack.get_parent() as Control
+			performance_metric_has_room = metric_panel.custom_minimum_size.x >= 100
+	_check(performance_metric_has_room, "Performance KPI cards retain enough width for readable labels on mobile")
 	game.call("_set_tab", "Finance")
 	game.call("_set_subtab", "Statements")
 	await process_frame
@@ -78,6 +104,12 @@ func _run() -> void:
 	_check(float(game.get("finance_period_seconds")) == 604800.0, "Finance period selector applies the 7-day reporting window")
 	var period_flow := service.cash_flow_for_period(604800.0)
 	_check(bool(period_flow.get("reconciled", false)), "Finance statement Cash Flow reconciles for a rolling period")
+	var finance_value_has_room := false
+	for child in (game.get("order_list") as Control).find_children("*", "Label", true, false):
+		if child is Label and child.text == "Opening cash":
+			for sibling in child.get_parent().get_children():
+				if sibling is Label and sibling != child and sibling.custom_minimum_size.x >= 44: finance_value_has_room = true
+	_check(finance_value_has_room, "Finance statement rows allocate enough width for monetary values")
 	var journal_page := service.transaction_history_page(8,0)
 	_check(int(journal_page.get("page_count",1)) > 1 and journal_page.get("items",[]).size() == 8,"Finance journal groups and paginates transactions")
 	game.call("_change_finance_history_page",1)
@@ -85,14 +117,103 @@ func _run() -> void:
 	game.call("_set_tab","Operations")
 	game.call("_set_operations_section","Maintenance")
 	await process_frame
-	var partner_service_button := false
+	var partner_profile_link := false
 	for child in (game.get("order_list") as Control).find_children("*","Button",true,false):
-		if child is Button and child.text == "Partner service": partner_service_button = true
-	_check(partner_service_button,"Maintenance view exposes self-paid partner servicing")
+		if child is Button and child.text.to_lower().contains("motorcycle") and child.text.contains("80%"): partner_profile_link = true
+	_check(partner_profile_link,"Maintenance links partner-owned maintenance to the individual profile")
 	var first_partner: Dictionary = service.workers[0]
 	var first_partner_cash := service.cash_sen
+	game.call("_open_worker_profile",str(first_partner.id))
+	await process_frame
+	var profile_service_button := false
+	for child in (game.get("order_list") as Control).find_children("*","Button",true,false):
+		if child is Button and child.text == "Partner-paid routine service": profile_service_button = true
+	_check(profile_service_button,"Worker profile contains partner-paid maintenance actions")
 	game.call("_partner_vehicle_maintenance",str(first_partner.id),"routine")
 	_check(str(first_partner.get("status","")) == "maintenance" and service.cash_sen == first_partner_cash,"Partner maintenance action disables vehicle while leaving platform cash unchanged")
+	game.call("_set_operations_section", "Workforce")
+	game.set("workforce_view", "directory")
+	game.call("_refresh")
+	await process_frame
+	await process_frame
+	var inline_training := false
+	for child in (game.get("order_list") as Control).find_children("*", "Button", true, false):
+		if child is Button and child.text.begins_with("Safe driving"): inline_training = true
+	_check(not inline_training, "Workforce directory keeps training actions out of compact rows")
+	game.call("_open_worker_profile", str(first_partner.id))
+	await process_frame
+	var training_in_profile := false
+	for child in (game.get("order_list") as Control).find_children("*", "Button", true, false):
+		if child is Button and child.text.begins_with("Safe driving"): training_in_profile = true
+	_check(training_in_profile, "Individual profile provides relevant training controls")
+	game.set("workforce_view", "recruitment")
+	game.call("_refresh")
+	await process_frame
+	var review_area := false
+	for child in (game.get("order_list") as Control).find_children("*", "Label", true, false):
+		if child is Label and child.text == "Candidate review": review_area = true
+	_check(review_area, "Recruitment centre has a dedicated candidate review area")
+	game.set("vehicle_view", "my_fleet")
+	game.set("vehicle_detail_id", "")
+	game.call("_set_operations_section", "Vehicles")
+	await process_frame
+	var direct_purchase := false
+	for child in (game.get("order_list") as Control).find_children("*", "Button", true, false):
+		if child is Button and child.text.begins_with("Buy "): direct_purchase = true
+	_check(not direct_purchase, "Fleet list separates browse/detail from purchase actions")
+	game.set("vehicle_view", "dealership")
+	game.call("_refresh")
+	await process_frame
+	var review_terms_button := false
+	for child in (game.get("order_list") as Control).find_children("*", "Button", true, false):
+		if child is Button and child.text == "Review vehicle and terms": review_terms_button = true
+	_check(review_terms_button, "Dealership offers a distinct vehicle-terms review")
+	var vehicle_count_before_purchase := service.vehicles.size()
+	game.call("_confirm_fleet_purchase", "motorcycle", "cash", false)
+	_check(is_instance_valid(game.get("fleet_confirmation_dialog")) and service.vehicles.size() == vehicle_count_before_purchase, "Vehicle purchase is confirmed before an asset is acquired")
+	(game.get("fleet_confirmation_dialog") as ConfirmationDialog).confirmed.emit()
+	_check(service.vehicles.size() == vehicle_count_before_purchase + 1, "Confirmed dealership purchase updates the fleet")
+	game.call("_set_operations_section", "Policies")
+	await process_frame
+	var policy_inputs := (game.get("order_list") as Control).find_children("*", "SpinBox", true, false)
+	_check(policy_inputs.size() >= 10, "Policies use grouped numeric fields rather than increment buttons")
+	var policy_input_width := false
+	for input in policy_inputs:
+		if input is SpinBox and input.custom_minimum_size.x >= 110: policy_input_width = true
+	_check(policy_input_width, "Policy numeric inputs reserve enough width for RM values and units")
+	var original_share := int(service.policies.get("partner_share_bps", 8000))
+	var share_input := policy_inputs[0] as SpinBox
+	share_input.value = minf(95.0, share_input.value + share_input.step)
+	_check(bool(game.get("policy_draft_dirty")) and int(service.policies.get("partner_share_bps", 8000)) == original_share, "Policy input stages changes until Save Changes")
+	game.call("_save_policy_draft")
+	_check(not bool(game.get("policy_draft_dirty")) and int(service.policies.get("partner_share_bps", 8000)) != original_share, "Save Changes applies valid policy values once")
+	var worker_status_before_termination := str(first_partner.get("employment_status", "active"))
+	game.call("_worker_action", str(first_partner.id), "terminate")
+	_check(is_instance_valid(game.get("fleet_confirmation_dialog")) and str(first_partner.get("employment_status", "active")) == worker_status_before_termination, "Termination waits for explicit confirmation")
+	(game.get("fleet_confirmation_dialog") as ConfirmationDialog).confirmed.emit()
+	_check(str(first_partner.get("employment_status", "")) == "terminated", "Confirmed worker termination applies the existing workforce action")
+	var policy_payload := service.to_save()
+	var policy_restore := IDMFleetWorkforceService.new()
+	_check(policy_restore.restore_or_migrate(policy_payload, [], float(service.cash_sen) / 100.0, 77) and int(policy_restore.policies.get("partner_share_bps", 0)) == int(service.policies.get("partner_share_bps", -1)), "Saved management policies survive workforce save and restore")
+	var empty_worker_service := game.get("fleet_workforce") as IDMFleetWorkforceService
+	empty_worker_service.workers.clear()
+	empty_worker_service.worker_id_index.clear()
+	empty_worker_service.rider_worker_index.clear()
+	empty_worker_service.vehicles.clear()
+	game.set("workforce_view", "directory")
+	game.call("_set_operations_section", "Workforce")
+	await process_frame
+	var workforce_empty := false
+	for child in (game.get("order_list") as Control).find_children("*", "Label", true, false):
+		if child is Label and child.text == "No workers match": workforce_empty = true
+	_check(workforce_empty, "Workforce displays an intentional empty state")
+	game.set("vehicle_view", "my_fleet")
+	game.call("_set_operations_section", "Vehicles")
+	await process_frame
+	var vehicle_empty := false
+	for child in (game.get("order_list") as Control).find_children("*", "Label", true, false):
+		if child is Label and child.text == "Your fleet is ready for its first vehicle": vehicle_empty = true
+	_check(vehicle_empty, "Empty fleet explains how to acquire the first company vehicle")
 	game.queue_free()
 	print("FLEET UI RESULT: %d passed, %d failed" % [passed,failed])
 	quit(1 if failed else 0)
