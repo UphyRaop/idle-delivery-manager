@@ -1231,6 +1231,20 @@ func update_policy(key: String, value: Variant) -> bool:
 		policies[key] = clampf(float(value), 20.0, 80.0)
 	elif key == "employee_base_salary_sen":
 		policies[key] = clampi(int(value), 150000, 1000000)
+	elif key == "employer_contribution_bps":
+		policies[key] = clampi(int(value), 0, 3000)
+	elif key == "partner_payout_interval_seconds":
+		var interval := float(value)
+		if interval not in [604800.0, 1209600.0]: return false
+		policies[key] = interval
+	elif key == "employee_payroll_interval_seconds":
+		var interval := float(value)
+		if interval not in [604800.0, 2592000.0]: return false
+		policies[key] = interval
+	elif key in ["monthly_office_rent_sen", "monthly_platform_cost_sen", "annual_insurance_sen", "annual_road_tax_sen"]:
+		policies[key] = clampi(int(value), 0, 10000000)
+	elif key == "workshop_capacity":
+		policies[key] = clampi(int(value), 1, 20)
 	elif key == "simulated_business_tax_bps":
 		policies[key] = clampi(int(value),0,3000)
 	else:

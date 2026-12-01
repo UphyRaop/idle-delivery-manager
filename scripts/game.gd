@@ -116,9 +116,23 @@ var operations_section := "Overview"
 var workforce_search_text := ""
 var workforce_filter := "all"
 var workforce_page := 0
+var workforce_sort := "name"
 var candidate_page := 0
+var booking_operations_filter := "active"
 var vehicle_page := 0
 var performance_page := 0
+var performance_period_index := 0
+var performance_sort := "contribution"
+var worker_profile_id := ""
+var workforce_view := "directory"
+var recruitment_type := "independent_partner"
+var vehicle_view := "my_fleet"
+var vehicle_detail_id := ""
+var catalog_vehicle_type := ""
+var vehicle_search_text := ""
+var policy_draft: Dictionary = {}
+var policy_draft_dirty := false
+var policy_save_button: Button
 var finance_history_page := 0
 var finance_period_seconds := 0.0
 var sheet_expanded := false
@@ -3060,14 +3074,7 @@ func _refresh() -> void:
 			if selected_subtab == "Fleet":
 				_render_fleet_operations(order_list)
 			else:
-				order_list.add_child(_label("COMPANY · %s" % player_company_name, 12, "#f1f6fa"))
-				var company_row := HBoxContainer.new()
-				company_row.add_theme_constant_override("separation", ThemeService.dense_space("sm"))
-				order_list.add_child(company_row)
-				company_row.add_child(_metric_card("PARTNERS", str(riders.size())))
-				company_row.add_child(_metric_card("DELIVERIES", str(delivered)))
-				var service_name := IDMServicePricing.label(player_company_service) if player_company_service in IDMServicePricing.service_ids() else "Existing service network"
-				order_list.add_child(_label("%s  ·  %s  ·  %s" % [service_name, player_starting_location, player_difficulty.capitalize()], 12, "#a8bac8"))
+				_render_operations_company(order_list)
 		"Finance":
 			var company_finance_label := _label("%s  ·  %s" % [player_company_name, player_starting_location], 11, "#91a8ba")
 			company_finance_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -3136,296 +3143,668 @@ func _refresh() -> void:
 
 func _render_fleet_operations(target: VBoxContainer) -> void:
 	var sections := ["Overview", "Bookings", "Workforce", "Vehicles", "Maintenance", "Performance", "Policies"]
-	var section_bar := HFlowContainer.new()
-	section_bar.add_theme_constant_override("h_separation", ThemeService.dense_space("xs"))
-	section_bar.add_theme_constant_override("v_separation", ThemeService.dense_space("xs"))
-	target.add_child(section_bar)
-	for section in sections:
-		var section_button := _button(section, func(): _set_operations_section(section))
-		section_button.custom_minimum_size = Vector2(_ui_size(86), _ui_size(44))
-		_set_button_variant(section_button, "selected" if operations_section == section else "quiet")
-		section_bar.add_child(section_button)
+	var nav := HBoxContainer.new()
+	nav.add_child(_label("OPERATIONS", 10, "#91a8ba"))
+	var section_picker := OptionButton.new()
+	section_picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	for index in range(sections.size()): section_picker.add_item(sections[index], index)
+	section_picker.select(maxi(0, sections.find(operations_section)))
+	section_picker.item_selected.connect(func(index: int): _set_operations_section(sections[index]))
+	nav.add_child(section_picker)
+	target.add_child(nav)
+	target.add_child(_label("Company operations  ·  %s" % player_company_name, 12, "#c4d3dd"))
 	var summary := fleet_workforce.workforce_summary()
 	match operations_section:
-		"Overview":
-			target.add_child(_label("FLEET & WORKFORCE OVERVIEW", 11, "#91a8ba"))
-			var metrics := HFlowContainer.new()
-			for pair in [["WORKFORCE",str(summary.total)],["PARTNERS",str(summary.partners)],["EMPLOYEES",str(summary.employees)],["AVAILABLE",str(summary.available)],["ACTIVE",str(summary.busy)],["COMPANY VEHICLES",str(summary.company_vehicles)]]:
-				metrics.add_child(_metric_card(pair[0], pair[1]))
-			target.add_child(metrics)
-			target.add_child(_label("Waiting bookings: %d  ·  Deliveries completed: %d" % [_waiting_count(), delivered], 12, "#c4d3dd"))
-			if summary.maintenance_vehicles > 0:
-				target.add_child(_label("%d company vehicle(s) need maintenance." % summary.maintenance_vehicles, 12, "#f0ad68"))
-			_add_section_jump(target, "Recruit workforce", "Workforce")
-			_add_section_jump(target, "Manage company vehicles", "Vehicles")
-			_add_section_jump(target, "Review upcoming costs", "Policies")
-		"Bookings":
-			target.add_child(_label("WAITING %d  ·  ACTIVE %d  ·  COMPLETED %d" % [_waiting_count(),_busy_count(),delivered], 12, "#f1f6fa"))
-			target.add_child(_label("Dispatch remains available from map booking pins and Waiting Bookings. Eligibility now respects workforce status and assigned company vehicles.", 12, "#a8bac8"))
-			var waiting_page_button := _button("Open Waiting Bookings", _open_waiting_bookings_page)
-			waiting_page_button.custom_minimum_size.y = _ui_size(46)
-			target.add_child(waiting_page_button)
-			for order in orders:
-				if str(order.get("status", "")) == "Interrupted":
-					target.add_child(_label("Booking %s · INTERRUPTED · cargo held at breakdown location" % str(order.get("id", "")), 12, "#f0ad68"))
-					var recovery_button := _button("Assign replacement partner", func(): _dispatch(int(order.get("id", -1))))
-					_set_button_variant(recovery_button, "action")
-					target.add_child(recovery_button)
-				elif str(order.get("status", "")) in ["On route", "On route to pickup", "On route to delivery"]:
-					target.add_child(_label("Booking %s · %s · Partner %02d" % [str(order.get("id", "")),str(order.get("status", "")),int(order.get("rider", -1))], 12, "#c4d3dd"))
-		"Workforce":
-			target.add_child(_label("INDEPENDENT PARTNERS & COMPANY EMPLOYEES", 11, "#91a8ba"))
-			var workforce_filters := HBoxContainer.new()
-			var worker_search := LineEdit.new()
-			worker_search.placeholder_text = "Search workforce"
-			worker_search.text = workforce_search_text
-			worker_search.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			worker_search.text_submitted.connect(_apply_workforce_search)
-			workforce_filters.add_child(worker_search)
-			var worker_type := OptionButton.new()
-			worker_type.add_item("All", 0)
-			worker_type.add_item("Partners", 1)
-			worker_type.add_item("Employees", 2)
-			worker_type.select(1 if workforce_filter == "independent_partner" else 2 if workforce_filter == "employee" else 0)
-			worker_type.item_selected.connect(_apply_workforce_filter)
-			workforce_filters.add_child(worker_type)
-			target.add_child(workforce_filters)
-			var recruit_row := HBoxContainer.new()
-			var partner_recruit := _button("Recruit Partner", func(): _create_recruitment_candidate("independent_partner"))
-			var employee_recruit := _button("Recruit Employee", func(): _create_recruitment_candidate("employee"))
-			partner_recruit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			employee_recruit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			recruit_row.add_child(partner_recruit)
-			recruit_row.add_child(employee_recruit)
-			target.add_child(recruit_row)
-			var campaign_row := HFlowContainer.new()
-			campaign_row.add_child(_button("Partner Campaign · RM250", func(): _launch_recruitment("independent_partner")))
-			campaign_row.add_child(_button("Employee Campaign · RM250", func(): _launch_recruitment("employee")))
-			target.add_child(campaign_row)
-			for campaign in fleet_workforce.campaigns:
-				if campaign.get("status", "") == "active":
-					var active_campaign_row := VBoxContainer.new()
-					var active_campaign_summary := _label("Campaign %s · %s · remaining refundable %s" % [campaign.id,str(campaign.workforce_type),_format_rm(float(campaign.remaining_sen)/100.0)], 11, "#a8bac8")
-					active_campaign_summary.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-					active_campaign_row.add_child(active_campaign_summary)
-					active_campaign_row.add_child(_button("Cancel + refund", func(): _cancel_recruitment_campaign(str(campaign.get("id", "")))))
-					target.add_child(active_campaign_row)
-			if not fleet_workforce.campaigns.is_empty(): target.add_child(_label("Advertising is expensed as candidates are generated; cancelling refunds the unused balance.",10,"#8197a8"))
-			var pending_candidates: Array[Dictionary] = []
-			for candidate_record in fleet_workforce.candidates:
-				if candidate_record.get("status", "") == "candidate": pending_candidates.append(candidate_record)
-			var candidate_pages := maxi(1,int(ceil(float(pending_candidates.size())/float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
-			candidate_page = clampi(candidate_page,0,candidate_pages-1)
-			var candidate_start := candidate_page*IDMFleetWorkforceService.MAX_WORKER_PAGE
-			var candidate_end := mini(pending_candidates.size(),candidate_start+IDMFleetWorkforceService.MAX_WORKER_PAGE)
-			for candidate_index in range(candidate_start,candidate_end):
-				var candidate: Dictionary = pending_candidates[candidate_index]
-				var candidate_row := VBoxContainer.new()
-				var profile := _label("%s · %s · %s · Reliability %.0f%%" % [candidate.name,str(candidate.workforce_type).replace("_"," "),str(candidate.vehicle_type),float(candidate.reliability)], 11, "#c4d3dd")
-				profile.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				candidate_row.add_child(profile)
-				var candidate_actions := HBoxContainer.new()
-				candidate_actions.add_child(_button("Accept", func(): _accept_recruitment_candidate(str(candidate.id))))
-				candidate_actions.add_child(_button("Reject", func(): _reject_recruitment_candidate(str(candidate.id))))
-				candidate_row.add_child(candidate_actions)
-				target.add_child(candidate_row)
-			if not pending_candidates.is_empty():
-				var candidate_pager := HBoxContainer.new()
-				candidate_pager.add_child(_button("Previous candidates",func(): _change_candidate_page(-1)))
-				candidate_pager.add_child(_label("%d–%d of %d · page %d/%d" % [candidate_start+1,candidate_end,pending_candidates.size(),candidate_page+1,candidate_pages],11,"#a8bac8"))
-				candidate_pager.add_child(_button("Next candidates",func(): _change_candidate_page(1)))
-				target.add_child(candidate_pager)
-			var filtered_workers: Array[Dictionary] = []
-			for worker in fleet_workforce.workers:
-				if workforce_filter != "all" and str(worker.get("workforce_type", "")) != workforce_filter: continue
-				if not workforce_search_text.is_empty() and not str(worker.get("name", "")).to_lower().contains(workforce_search_text.to_lower()): continue
-				filtered_workers.append(worker)
-			var page_count := maxi(1, int(ceil(float(filtered_workers.size()) / float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
-			workforce_page = clampi(workforce_page, 0, page_count - 1)
-			var page_start := workforce_page * IDMFleetWorkforceService.MAX_WORKER_PAGE
-			var page_end := mini(filtered_workers.size(), page_start + IDMFleetWorkforceService.MAX_WORKER_PAGE)
-			for worker_index in range(page_start, page_end):
-				var worker: Dictionary = filtered_workers[worker_index]
-				var row := VBoxContainer.new()
-				var status := _label("%s · %s · %s · Lv.%d" % [str(worker.get("name","Partner")),str(worker.get("workforce_type","partner")).replace("_"," "),str(worker.get("status","offline")),int(worker.get("experience",1))], 11, "#f1f6fa")
-				status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				row.add_child(status)
-				var worker_actions := HFlowContainer.new()
-				if worker.get("status", "") not in ["delivering","training","maintenance","suspended"]:
-					worker_actions.add_child(_button("Online" if not worker.get("online",false) else "Offline", func(): _toggle_worker_online(str(worker.id))))
-				if worker.get("workforce_type", "") == "independent_partner" and worker.get("status", "") == "available":
-					worker_actions.add_child(_button("Break", func(): _set_worker_availability(str(worker.id),"on_break")))
-				elif worker.get("workforce_type", "") == "employee":
-					worker_actions.add_child(_button("06–14", func(): _apply_employee_shift(str(worker.id),6,14)))
-					worker_actions.add_child(_button("14–22", func(): _apply_employee_shift(str(worker.id),14,22)))
-					worker_actions.add_child(_button("22–06", func(): _apply_employee_shift(str(worker.id),22,6)))
-				row.add_child(worker_actions)
-				target.add_child(row)
-				var training_actions := HFlowContainer.new()
-				for training_id in IDMFleetEconomyConfig.TRAINING:
-					var training_config: Dictionary = IDMFleetEconomyConfig.TRAINING[training_id]
-					var skill_level := int(worker.get("skills", {}).get(str(training_config.get("skill", "")), 0))
-					training_actions.add_child(_button("%s %d/5 · %s" % [str(training_config.get("label", training_id)), skill_level, _format_rm(float(training_config.get("cost_sen", 0))/100.0)], func(): _train_worker(str(worker.id), str(training_id))))
-				target.add_child(training_actions)
-				var compensation_row := HFlowContainer.new()
-				var allowance_value := int(worker.get("partner_allowance_sen",worker.get("employee_allowance_sen",0)))
-				compensation_row.add_child(_label("Allowance %s/job" % _format_rm(float(allowance_value)/100.0),10,"#a8bac8"))
-				compensation_row.add_child(_button("Allowance −RM0.50",func(): _change_worker_allowance(str(worker.id),allowance_value-50)))
-				compensation_row.add_child(_button("Allowance +RM0.50",func(): _change_worker_allowance(str(worker.id),allowance_value+50)))
-				if str(worker.get("workforce_type","")) == "independent_partner":
-					var worker_share := int(worker.get("partner_share_bps_override",fleet_workforce.policies.get("partner_share_bps",8000)))
-					compensation_row.add_child(_label("Share %.0f%%" % (float(worker_share)/100.0),10,"#a8bac8"))
-					compensation_row.add_child(_button("Share −5%",func(): _change_worker_compensation(str(worker.id),worker_share-500)))
-					compensation_row.add_child(_button("Share +5%",func(): _change_worker_compensation(str(worker.id),worker_share+500)))
-				target.add_child(compensation_row)
-			var workforce_pager := HBoxContainer.new()
-			workforce_pager.add_child(_button("Previous", func(): _change_workforce_page(-1)))
-			workforce_pager.add_child(_label("%d–%d of %d · page %d/%d" % [page_start + 1, page_end, filtered_workers.size(), workforce_page + 1, page_count], 11, "#a8bac8"))
-			workforce_pager.add_child(_button("Next", func(): _change_workforce_page(1)))
-			target.add_child(workforce_pager)
-		"Vehicles":
-			target.add_child(_label("COMPANY-OWNED AND LEASED VEHICLES · PARTNER VEHICLES REMAIN PARTNER ASSETS", 11, "#91a8ba"))
-			var buy_row := HFlowContainer.new()
-			for vehicle_type in ["motorcycle", "car", "van", "truck"]:
-				var config: Dictionary = IDMFleetEconomyConfig.VEHICLES[vehicle_type]
-				buy_row.add_child(_button("Buy %s · %s" % [config.label,_format_rm(float(config.purchase_sen)/100.0)], func(): _confirm_fleet_purchase(vehicle_type,"cash",false)))
-			target.add_child(buy_row)
-			var finance_row := HFlowContainer.new()
-			for vehicle_type in ["motorcycle", "car", "van", "truck"]:
-				var config: Dictionary = IDMFleetEconomyConfig.VEHICLES[vehicle_type]
-				finance_row.add_child(_button("Finance %s" % config.label, func(): _confirm_fleet_purchase(vehicle_type,"finance",false)))
-				finance_row.add_child(_button("Lease %s" % config.label, func(): _confirm_fleet_purchase(vehicle_type,"lease",false)))
-				finance_row.add_child(_button("Used %s" % config.label, func(): _confirm_fleet_purchase(vehicle_type,"cash",true)))
-			target.add_child(finance_row)
-			var active_vehicles: Array[Dictionary] = []
-			for listed_vehicle in fleet_workforce.vehicles:
-				if listed_vehicle.get("ownership", "") != "disposed": active_vehicles.append(listed_vehicle)
-			var vehicle_pages := maxi(1, int(ceil(float(active_vehicles.size()) / float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
-			vehicle_page = clampi(vehicle_page, 0, vehicle_pages - 1)
-			var vehicle_start := vehicle_page * IDMFleetWorkforceService.MAX_WORKER_PAGE
-			var vehicle_end := mini(active_vehicles.size(), vehicle_start + IDMFleetWorkforceService.MAX_WORKER_PAGE)
-			for vehicle_index in range(vehicle_start, vehicle_end):
-				var vehicle: Dictionary = active_vehicles[vehicle_index]
-				var row := HBoxContainer.new()
-				var detail := _label("%s · %s · %.0f%% · %s · %s km" % [str(vehicle.model),str(vehicle.ownership).replace("_"," "),float(vehicle.condition),str(vehicle.status),str(snappedf(float(vehicle.mileage_km),0.1))], 11, "#c4d3dd")
-				detail.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				row.add_child(detail)
-				if vehicle.get("assigned_worker_id", "") == "":
-					for worker in fleet_workforce.workers:
-						if worker.get("workforce_type", "") == "employee" and worker.get("vehicle_id", "") == "" and worker.get("vehicle_type", "") == vehicle.get("category", ""):
-							row.add_child(_button("Assign", func(): _assign_vehicle(str(worker.id),str(vehicle.id),int(worker.rider_id))))
-							break
-				if vehicle.get("ownership", "") == "company_owned" and vehicle.get("assigned_worker_id", "") == "": row.add_child(_button("Sell", func(): _confirm_vehicle_sale(str(vehicle.id))))
-				target.add_child(row)
-			var vehicle_pager := HBoxContainer.new()
-			vehicle_pager.add_child(_button("Previous", func(): _change_vehicle_page(-1)))
-			vehicle_pager.add_child(_label("%d–%d of %d · page %d/%d" % [vehicle_start + 1, vehicle_end, active_vehicles.size(), vehicle_page + 1, vehicle_pages], 11, "#a8bac8"))
-			vehicle_pager.add_child(_button("Next", func(): _change_vehicle_page(1)))
-			target.add_child(vehicle_pager)
-		"Maintenance":
-			target.add_child(_label("EXTERNAL WORKSHOP · SIMULATED COSTS AND DOWNTIME", 11, "#91a8ba"))
-			for vehicle in fleet_workforce.vehicles:
-				if vehicle.get("ownership", "") not in ["company_owned","leased"]: continue
-				var row := HBoxContainer.new()
-				var detail := _label("%s · %.0f%% · %.0f / %.0f km · %s" % [str(vehicle.model),float(vehicle.condition),float(vehicle.mileage_km)-float(vehicle.last_service_mileage_km),float(vehicle.service_interval_km),str(vehicle.status)], 11, "#c4d3dd")
-				detail.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				row.add_child(detail)
-				if vehicle.get("status", "") not in ["delivering","maintenance","disposed"]:
-					row.add_child(_button("Service", func(): _maintain_vehicle(str(vehicle.id),"routine")))
-					row.add_child(_button("Repair", func(): _maintain_vehicle(str(vehicle.id),"repair")))
-				target.add_child(row)
-			target.add_child(_label("INDEPENDENT PARTNER VEHICLES · PARTNER-PAID",11,"#91a8ba"))
-			for partner_worker in fleet_workforce.workers:
-				if str(partner_worker.get("workforce_type","")) != "independent_partner": continue
-				var partner_condition := float(partner_worker.get("vehicle_condition",100.0))
-				if partner_condition >= 90.0 and str(partner_worker.get("status","")) != "maintenance": continue
-				var partner_row := HBoxContainer.new()
-				var partner_detail := _label("%s · %s · %.0f%% · %s · own expense %s" % [str(partner_worker.get("name","Partner")),str(partner_worker.get("vehicle_type","motorcycle")),partner_condition,str(partner_worker.get("status","offline")),_format_rm(float(partner_worker.get("partner_personal_maintenance_spend_sen",0))/100.0)],11,"#c4d3dd")
-				partner_detail.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				partner_row.add_child(partner_detail)
-				if str(partner_worker.get("status","")) != "maintenance":
-					partner_row.add_child(_button("Partner service",func(): _partner_vehicle_maintenance(str(partner_worker.id),"routine")))
-					partner_row.add_child(_button("Partner repair",func(): _partner_vehicle_maintenance(str(partner_worker.id),"repair")))
-				target.add_child(partner_row)
-			target.add_child(_button("Automatic maintenance: %s" % ("On" if fleet_workforce.policies.get("auto_maintenance_enabled",false) else "Off"), _toggle_automatic_maintenance))
-			target.add_child(_label("Independent partners pay their own workshop costs; no company cash or expense is posted.", 11, "#a8bac8"))
-		"Performance":
-			var performance := fleet_workforce.performance_summary()
-			target.add_child(_label("COMPLETED %d · ON-TIME %.1f%% · ACCEPTANCE %.1f%% · AVG RATING %.2f · %.2f deliveries/hour" % [performance.completed_jobs,performance.on_time_rate*100.0,performance.acceptance_rate*100.0,performance.average_rating,performance.deliveries_per_working_hour], 12, "#f1f6fa"))
-			for snapshot in fleet_workforce.performance_history.slice(maxi(0,fleet_workforce.performance_history.size()-7)):
-				target.add_child(_label("Daily snapshot · %s jobs · on time %.1f%% · rating %.2f" % [str(snapshot.get("completed_jobs",0)),float(snapshot.get("on_time_rate",0.0))*100.0,float(snapshot.get("average_rating",0.0))],10,"#91a8ba"))
-			for alert in fleet_workforce.events:
-				if str(alert.get("type","")) == "retention_alert":
-					target.add_child(_label("Retention alert · %s satisfaction %.0f%%" % [str(alert.get("source_id","worker")),float(alert.get("satisfaction",0.0))],11,"#f0ad68"))
-			var ranked_workers: Array[Dictionary] = fleet_workforce.workers.duplicate()
-			ranked_workers.sort_custom(func(left: Dictionary, right: Dictionary) -> bool: return int(left.get("company_contribution_sen", 0)) > int(right.get("company_contribution_sen", 0)))
-			var performance_pages := maxi(1, int(ceil(float(ranked_workers.size()) / float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
-			performance_page = clampi(performance_page,0,performance_pages-1)
-			var performance_start := performance_page * IDMFleetWorkforceService.MAX_WORKER_PAGE
-			var performance_end := mini(ranked_workers.size(),performance_start+IDMFleetWorkforceService.MAX_WORKER_PAGE)
-			for worker_index in range(performance_start,performance_end):
-				var worker: Dictionary = ranked_workers[worker_index]
-				var single := fleet_workforce.performance_summary(str(worker.id))
-				var row := VBoxContainer.new()
-				var detail := _label("%s · %d jobs · %.1f%% on-time · %.1f stars · RM%.2f contribution" % [str(worker.name),int(single.completed_jobs),float(single.on_time_rate)*100.0,float(single.average_rating),float(single.company_contribution_sen)/100.0], 11, "#c4d3dd")
-				detail.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				row.add_child(detail)
-				var actions := HFlowContainer.new()
-				actions.add_child(_button("Coach", func(): _worker_action(str(worker.id),"coach")))
-				if worker.get("employment_status", "active") == "active":
-					if str(worker.get("status","")) == "suspended":
-						actions.add_child(_button("Reinstate", func(): _worker_action(str(worker.id),"reinstate")))
-					else:
-						actions.add_child(_button("Suspend", func(): _worker_action(str(worker.id),"suspend")))
-						actions.add_child(_button("Warn", func(): _worker_action(str(worker.id),"warn")))
-						actions.add_child(_button("Improvement plan", func(): _worker_action(str(worker.id),"improvement_plan")))
-						actions.add_child(_button("Terminate", func(): _worker_action(str(worker.id),"terminate")))
-				elif worker.get("employment_status", "") == "terminated":
-					actions.add_child(_label("Former worker",10,"#91a8ba"))
-				else:
-					actions.add_child(_button("Reinstate", func(): _worker_action(str(worker.id),"reinstate")))
-				row.add_child(actions)
-				target.add_child(row)
-			var performance_pager := HBoxContainer.new()
-			performance_pager.add_child(_button("Previous", func(): _change_performance_page(-1)))
-			performance_pager.add_child(_label("%d–%d of %d · page %d/%d" % [performance_start+1,performance_end,ranked_workers.size(),performance_page+1,performance_pages],11,"#a8bac8"))
-			performance_pager.add_child(_button("Next", func(): _change_performance_page(1)))
-			target.add_child(performance_pager)
-		"Policies":
-			target.add_child(_label("COMPENSATION & OPERATING POLICIES", 11, "#91a8ba"))
-			target.add_child(_label("Partner share: %.0f%% · payout every %d days" % [float(fleet_workforce.policies.partner_share_bps)/100.0,int(fleet_workforce.policies.partner_payout_interval_seconds/86400.0)], 12, "#f1f6fa"))
-			var share_row := HBoxContainer.new()
-			share_row.add_child(_button("Partner share −5%", func(): _change_policy("partner_share_bps",int(fleet_workforce.policies.partner_share_bps)-500)))
-			share_row.add_child(_button("Partner share +5%", func(): _change_policy("partner_share_bps",int(fleet_workforce.policies.partner_share_bps)+500)))
-			target.add_child(share_row)
-			target.add_child(_label("Peak incentive cap: %s · Simulated fuel price: RM%.2f / L" % [_format_rm(float(fleet_workforce.policies.peak_incentive_sen)/100.0),float(fleet_workforce.policies.fuel_price_sen_per_litre)/100.0],12,"#c4d3dd"))
-			target.add_child(_label("Performance bonus: %s · Employee per-delivery incentive: %s" % [_format_rm(float(fleet_workforce.policies.performance_bonus_sen)/100.0),_format_rm(float(fleet_workforce.policies.employee_delivery_incentive_sen)/100.0)],12,"#c4d3dd"))
-			var expense_policy_row := HFlowContainer.new()
-			expense_policy_row.add_child(_button("Incentive −RM1",func(): _change_policy("peak_incentive_sen",int(fleet_workforce.policies.peak_incentive_sen)-100)))
-			expense_policy_row.add_child(_button("Incentive +RM1",func(): _change_policy("peak_incentive_sen",int(fleet_workforce.policies.peak_incentive_sen)+100)))
-			expense_policy_row.add_child(_button("Fuel −RM0.25/L",func(): _change_policy("fuel_price_sen_per_litre",int(fleet_workforce.policies.fuel_price_sen_per_litre)-25)))
-			expense_policy_row.add_child(_button("Fuel +RM0.25/L",func(): _change_policy("fuel_price_sen_per_litre",int(fleet_workforce.policies.fuel_price_sen_per_litre)+25)))
-			expense_policy_row.add_child(_button("Bonus −RM0.50",func(): _change_policy("performance_bonus_sen",int(fleet_workforce.policies.performance_bonus_sen)-50)))
-			expense_policy_row.add_child(_button("Bonus +RM0.50",func(): _change_policy("performance_bonus_sen",int(fleet_workforce.policies.performance_bonus_sen)+50)))
-			expense_policy_row.add_child(_button("Employee +RM0.50/job",func(): _change_policy("employee_delivery_incentive_sen",int(fleet_workforce.policies.employee_delivery_incentive_sen)+50)))
-			target.add_child(expense_policy_row)
-			target.add_child(_label("Employee base salary: %s / month · Employer contribution: %.1f%% · Simulated annual income tax: %.1f%%" % [_format_rm(float(fleet_workforce.policies.employee_base_salary_sen)/100.0),float(fleet_workforce.policies.employer_contribution_bps)/100.0,float(fleet_workforce.policies.simulated_business_tax_bps)/100.0], 12, "#c4d3dd"))
-			target.add_child(_label("Tax is a configurable game assumption, not statutory tax advice.", 10, "#91a8ba"))
-			var estimated := 0
-			for bill in fleet_workforce.upcoming_expenses(): estimated += int(bill.get("amount_sen", 0))
-			target.add_child(_label("Current obligations and next instalments: %s" % _format_rm(float(estimated)/100.0), 12, "#f0ad68" if estimated > int(cash*100.0) else "#a8bac8"))
-			var threshold := _button("Auto-maintenance threshold: %.0f%%" % float(fleet_workforce.policies.maintenance_threshold), _cycle_maintenance_threshold)
-			target.add_child(threshold)
+		"Overview": _render_operations_overview(target, summary)
+		"Bookings": _render_operations_bookings(target)
+		"Workforce": _render_operations_workforce(target)
+		"Vehicles": _render_operations_vehicles(target)
+		"Maintenance": _render_operations_maintenance(target)
+		"Performance": _render_operations_performance(target)
+		"Policies": _render_operations_policies(target)
+
+func _render_operations_overview(target: VBoxContainer, summary: Dictionary) -> void:
+	var metrics := HFlowContainer.new()
+	for pair in [["WORKFORCE",str(summary.total)],["AVAILABLE",str(summary.available)],["ACTIVE JOBS",str(summary.busy)],["WAITING",str(_waiting_count())],["COMPANY VEHICLES",str(summary.company_vehicles)],["MAINTENANCE",str(summary.maintenance_vehicles)]]:
+		var metric := _metric_card(pair[0], pair[1])
+		metric.custom_minimum_size.x = _ui_size(132)
+		metrics.add_child(metric)
+	target.add_child(metrics)
+	var alerts := _management_card("Operational status", "Live counts from the current company")
+	_card_add(alerts, _management_line("Completed deliveries", str(delivered)))
+	_card_add(alerts, _management_line("Eligible partners", str(summary.available)))
+	_card_add(alerts, _management_line("Company vehicles awaiting service", str(summary.maintenance_vehicles), "#f0ad68" if int(summary.maintenance_vehicles) > 0 else "#c4d3dd"))
+	target.add_child(alerts)
+	var quick := _management_card("Quick access", "Manage the areas that need attention")
+	var jumps := HFlowContainer.new()
+	for item in [["Bookings", "Bookings"], ["Workforce", "Workforce"], ["Recruitment centre", "Workforce"], ["Vehicle fleet", "Vehicles"], ["Upcoming costs", "Policies"]]:
+		var item_name := str(item[0])
+		var item_section := str(item[1])
+		jumps.add_child(_button(item_name, func():
+			workforce_view = "recruitment" if item_name == "Recruitment centre" else workforce_view
+			_set_operations_section(item_section)
+		))
+	_card_add(quick, jumps)
+	target.add_child(quick)
+
+func _render_operations_bookings(target: VBoxContainer) -> void:
+	var metrics := HFlowContainer.new()
+	for pair in [["WAITING",str(_waiting_count())],["ACTIVE",str(_busy_count())],["COMPLETED",str(delivered)]]: metrics.add_child(_metric_card(pair[0], pair[1]))
+	target.add_child(metrics)
+	var booking_panel := _management_card("Booking operations", "Dispatch from the map or waiting list")
+	var open_waiting := _button("Open waiting bookings", _open_waiting_bookings_page)
+	_set_button_variant(open_waiting, "action")
+	_card_add(booking_panel, open_waiting)
+	var filters := HBoxContainer.new()
+	filters.add_child(_label("Show", 11, "#a8bac8"))
+	var status_picker := OptionButton.new()
+	for entry in [["Active", "active"], ["Waiting", "waiting"], ["Completed", "completed"], ["Cancelled", "cancelled"], ["All", "all"]]: status_picker.add_item(str(entry[0]))
+	var filter_index := ["active", "waiting", "completed", "cancelled", "all"].find(booking_operations_filter)
+	status_picker.select(maxi(0, filter_index))
+	status_picker.item_selected.connect(func(index: int): booking_operations_filter = ["active", "waiting", "completed", "cancelled", "all"][index]; _refresh())
+	filters.add_child(status_picker)
+	_card_add(booking_panel, filters)
+	var visible := 0
+	for order in orders:
+		var state := str(order.get("status", ""))
+		var category := "waiting" if state == "Waiting" else "active" if state == "Interrupted" or state.begins_with("On route") else "completed" if state.to_lower().contains("completed") or state.to_lower() == "delivered" else "cancelled" if state.to_lower().contains("cancel") else "other"
+		if booking_operations_filter == "active" and category != "active": continue
+		if booking_operations_filter != "all" and booking_operations_filter != "active" and category != booking_operations_filter: continue
+		if category == "other": continue
+		visible += 1
+		var booking_id := int(order.get("id", -1))
+		var card := _management_card("Booking %s  ·  %s" % [str(booking_id), IDMServicePricing.short_label(str(order.get("service_type", "parcel_logistics")))], "%s  ·  %s" % [state, _format_rm(float(order.get("payout", 0.0)))])
+		_card_add(card, _management_line("Assigned partner", "Partner %02d" % int(order.get("rider", -1)) if int(order.get("rider", -1)) >= 0 else "Unassigned"))
+		if state == "Interrupted":
+			_card_add(card, _label("Cargo remains at the breakdown location.", 11, "#f0ad68"))
+			_card_add(card, _button("Assign eligible replacement", func(): _dispatch(booking_id)))
+		else:
+			_card_add(card, _button("Review on map", func(): _open_order_on_map(booking_id)))
+		_card_add(booking_panel, card)
+	if visible == 0: _card_add(booking_panel, _empty_state("No %s bookings" % (booking_operations_filter if booking_operations_filter != "all" else "recorded"), "Bookings appear as service demand develops."))
+	target.add_child(booking_panel)
+
+func _render_operations_workforce(target: VBoxContainer) -> void:
+	if workforce_view == "profile" and not worker_profile_id.is_empty():
+		_render_worker_profile(target, worker_profile_id)
+		return
+	if workforce_view == "recruitment":
+		_render_recruitment_centre(target)
+		return
+	var top := HBoxContainer.new()
+	top.add_child(_label("Workforce", 18, "#f1f6fa"))
+	var recruit := _button("Recruitment centre", func(): workforce_view = "recruitment"; _refresh())
+	_set_button_variant(recruit, "action")
+	top.add_child(recruit)
+	target.add_child(top)
+	var filters := VBoxContainer.new()
+	var search := LineEdit.new()
+	search.placeholder_text = "Search by name"
+	search.text = workforce_search_text
+	search.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	search.text_submitted.connect(_apply_workforce_search)
+	search.text_submitted.connect(func(_value: String): search.release_focus())
+	filters.add_child(search)
+	var selectors := HBoxContainer.new()
+	var type_picker := OptionButton.new()
+	type_picker.add_item("All types", 0)
+	type_picker.add_item("Partners", 1)
+	type_picker.add_item("Employees", 2)
+	type_picker.select(1 if workforce_filter == "independent_partner" else 2 if workforce_filter == "employee" else 0)
+	type_picker.item_selected.connect(_apply_workforce_filter)
+	type_picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	selectors.add_child(type_picker)
+	var sort_picker := OptionButton.new()
+	sort_picker.add_item("Name A–Z", 0)
+	sort_picker.add_item("Level", 1)
+	sort_picker.add_item("Status", 2)
+	sort_picker.select(1 if workforce_sort == "level" else 2 if workforce_sort == "status" else 0)
+	sort_picker.item_selected.connect(_set_workforce_sort)
+	sort_picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	selectors.add_child(sort_picker)
+	filters.add_child(selectors)
+	target.add_child(filters)
+	var filtered: Array[Dictionary] = []
+	for worker in fleet_workforce.workers:
+		if workforce_filter != "all" and str(worker.get("workforce_type", "")) != workforce_filter: continue
+		if not workforce_search_text.is_empty() and not str(worker.get("name", "")).to_lower().contains(workforce_search_text.to_lower()): continue
+		filtered.append(worker)
+	filtered.sort_custom(func(left: Dictionary, right: Dictionary) -> bool:
+			if workforce_sort == "level": return int(left.get("experience",1)) > int(right.get("experience",1))
+			if workforce_sort == "status": return str(left.get("status","")) < str(right.get("status",""))
+			return str(left.get("name","" )).to_lower() < str(right.get("name","" )).to_lower()
+	)
+	var pages := maxi(1, int(ceil(float(filtered.size()) / float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
+	workforce_page = clampi(workforce_page, 0, pages - 1)
+	var first := workforce_page * IDMFleetWorkforceService.MAX_WORKER_PAGE
+	var last := mini(filtered.size(), first + IDMFleetWorkforceService.MAX_WORKER_PAGE)
+	if filtered.is_empty(): target.add_child(_empty_state("No workers match", "Try another name or workforce filter."))
+	for index in range(first, last):
+		var worker: Dictionary = filtered[index]
+		var vehicle_name := "Own %s" % str(worker.get("vehicle_type", "vehicle")).capitalize() if str(worker.get("workforce_type", "")) == "independent_partner" else str(fleet_workforce.vehicle_by_id(str(worker.get("vehicle_id", ""))).get("model", "Vehicle unassigned"))
+		var worker_card := _management_card(str(worker.get("name", "Worker")), "%s  ·  %s  ·  Level %d" % ["Independent partner" if str(worker.get("workforce_type", "")) == "independent_partner" else "Company employee", vehicle_name, int(worker.get("experience", 1))])
+		var profile_button := _button("Open profile  ·  %s" % str(worker.get("status", "offline")).replace("_", " ").capitalize(), func(): _open_worker_profile(str(worker.get("id", ""))))
+		profile_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		_card_add(worker_card, profile_button)
+		target.add_child(worker_card)
+	target.add_child(_pager(first, last, filtered.size(), workforce_page, pages, "_change_workforce_page"))
+
+func _render_worker_profile(target: VBoxContainer, worker_id: String) -> void:
+	var worker := fleet_workforce.worker_by_id(worker_id)
+	if worker.is_empty():
+		workforce_view = "directory"
+		worker_profile_id = ""
+		_render_operations_workforce(target)
+		return
+	var back := _button("‹ Workforce", func(): workforce_view = "directory"; worker_profile_id = ""; _refresh())
+	target.add_child(back)
+	var kind := "Independent partner" if str(worker.get("workforce_type", "")) == "independent_partner" else "Company employee"
+	var assigned_vehicle := fleet_workforce.vehicle_by_id(str(worker.get("vehicle_id", "")))
+	var vehicle_text := "Partner-owned %s" % str(worker.get("vehicle_type", "vehicle")) if str(worker.get("workforce_type", "")) == "independent_partner" else str(assigned_vehicle.get("model", "No company vehicle assigned"))
+	var profile := _management_card(str(worker.get("name", "Worker")), "%s  ·  %s  ·  Level %d" % [kind, str(worker.get("status", "offline")).replace("_", " ").capitalize(), int(worker.get("experience", 1))])
+	_card_add(profile, _management_line("Vehicle", vehicle_text))
+	_card_add(profile, _management_line("Service eligibility", ", ".join(PackedStringArray(worker.get("service_eligibility", [])))))
+	_card_add(profile, _management_line("Completed jobs", str(int(worker.get("completed_jobs", 0)))))
+	_card_add(profile, _management_line("Gross earnings", _format_rm(float(worker.get("gross_earnings_sen", 0)) / 100.0)))
+	_card_add(profile, _management_line("Company contribution", _format_rm(float(worker.get("company_contribution_sen", 0)) / 100.0)))
+	target.add_child(profile)
+	var availability := _management_card("Availability", "Current shift and booking eligibility")
+	var controls := HFlowContainer.new()
+	if str(worker.get("status", "")) not in ["delivering", "training", "maintenance", "suspended"]:
+		controls.add_child(_button("Set online" if not bool(worker.get("online", false)) else "Set offline", func(): _toggle_worker_online(worker_id)))
+		if str(worker.get("workforce_type", "")) == "independent_partner":
+			controls.add_child(_button("Start a break", func(): _set_worker_availability(worker_id, "on_break")))
+		else:
+			controls.add_child(_button("Morning 06–14", func(): _apply_employee_shift(worker_id, 6, 14)))
+			controls.add_child(_button("Evening 14–22", func(): _apply_employee_shift(worker_id, 14, 22)))
+			controls.add_child(_button("Night 22–06", func(): _apply_employee_shift(worker_id, 22, 6)))
+	_card_add(availability, controls)
+	if str(worker.get("workforce_type", "")) == "independent_partner" and str(worker.get("status", "")) not in ["delivering", "training", "suspended"]:
+		_card_add(availability, _button("Partner-paid routine service", func(): _partner_vehicle_maintenance(worker_id, "routine")))
+		_card_add(availability, _button("Partner-paid repair", func(): _partner_vehicle_maintenance(worker_id, "repair")))
+	target.add_child(availability)
+	var compensation := _management_card("Compensation", "Individual terms; policy changes do not rewrite past earnings")
+	var allowance := int(worker.get("partner_allowance_sen", worker.get("employee_allowance_sen", 0)))
+	_card_add(compensation, _management_line("Allowance per job", _format_rm(float(allowance) / 100.0)))
+	var amount_row := HBoxContainer.new()
+	var allowance_input := SpinBox.new()
+	allowance_input.min_value = 0
+	allowance_input.max_value = 100
+	allowance_input.step = 0.5
+	allowance_input.prefix = "RM "
+	allowance_input.value = float(allowance) / 100.0
+	amount_row.add_child(allowance_input)
+	amount_row.add_child(_button("Save allowance", func(): _change_worker_allowance(worker_id, int(round(allowance_input.value * 100.0)))))
+	if str(worker.get("workforce_type", "")) == "independent_partner":
+		var share := int(worker.get("partner_share_bps_override", fleet_workforce.policies.get("partner_share_bps", 8000)))
+		_card_add(compensation, _management_line("Partner share", "%.0f%%" % (float(share) / 100.0)))
+		var share_slider := HSlider.new()
+		share_slider.min_value = 50
+		share_slider.max_value = 95
+		share_slider.step = 1
+		share_slider.value = float(share) / 100.0
+		_card_add(compensation, share_slider)
+		_card_add(compensation, _button("Save partner share", func(): _change_worker_compensation(worker_id, int(round(share_slider.value * 100.0)))))
+	_card_add(compensation, amount_row)
+	target.add_child(compensation)
+	var training := _management_card("Training", "Training temporarily makes this worker unavailable")
+	var training_rows := HFlowContainer.new()
+	for training_id in IDMFleetEconomyConfig.TRAINING:
+		var config: Dictionary = IDMFleetEconomyConfig.TRAINING[training_id]
+		var skill_name := str(config.get("skill", ""))
+		var skill_level := int(worker.get("skills", {}).get(skill_name, 0))
+		training_rows.add_child(_button("%s · %d/5 · %s" % [str(config.get("label", training_id)), skill_level, _format_rm(float(config.get("cost_sen", 0)) / 100.0)], func(): _train_worker(worker_id, str(training_id))))
+	_card_add(training, training_rows)
+	target.add_child(training)
+	var actions := _management_card("Performance actions", "Destructive actions always require confirmation")
+	var action_row := HFlowContainer.new()
+	action_row.add_child(_button("Coach", func(): _worker_action(worker_id, "coach")))
+	action_row.add_child(_button("Warn", func(): _worker_action(worker_id, "warn")))
+	action_row.add_child(_button("Improvement plan", func(): _worker_action(worker_id, "improvement_plan")))
+	if str(worker.get("employment_status", "active")) == "active":
+		action_row.add_child(_button("Suspend", func(): _worker_action(worker_id, "suspend")))
+		action_row.add_child(_button("Terminate", func(): _worker_action(worker_id, "terminate")))
+	else:
+		action_row.add_child(_button("Reinstate", func(): _worker_action(worker_id, "reinstate")))
+	_card_add(actions, action_row)
+	target.add_child(actions)
+
+func _render_recruitment_centre(target: VBoxContainer) -> void:
+	target.add_child(_button("‹ Workforce directory", func(): workforce_view = "directory"; _refresh()))
+	target.add_child(_label("Recruitment centre", 18, "#f1f6fa"))
+	target.add_child(_label("Screen candidates and control campaign spend before growing the network.", 12, "#91a8ba"))
+	var type_row := HBoxContainer.new()
+	for pair in [["Independent partners", "independent_partner"], ["Company employees", "employee"]]:
+		var type_name := str(pair[0])
+		var type_id := str(pair[1])
+		var type_button := _button(type_name, func(): recruitment_type = type_id; candidate_page = 0; _refresh())
+		_set_button_variant(type_button, "selected" if recruitment_type == type_id else "quiet")
+		type_row.add_child(type_button)
+	target.add_child(type_row)
+	var campaign := _management_card("%s recruitment" % ("Partner" if recruitment_type == "independent_partner" else "Employee"), "Campaign advertising is expensed as candidates arrive.")
+	var create_row := HFlowContainer.new()
+	create_row.add_child(_button("Generate individual candidate", func(): _create_recruitment_candidate(recruitment_type)))
+	create_row.add_child(_button("Launch RM250 campaign", func(): _launch_recruitment(recruitment_type)))
+	_card_add(campaign, create_row)
+	for active_campaign in fleet_workforce.campaigns:
+		if str(active_campaign.get("status", "")) != "active" or str(active_campaign.get("workforce_type", "")) != recruitment_type: continue
+		var campaign_card := _management_card("Campaign %s" % str(active_campaign.get("id", "")), "Remaining budget %s" % _format_rm(float(active_campaign.get("remaining_sen", 0)) / 100.0))
+		_card_add(campaign_card, _button("Cancel campaign and refund unused balance", func(): _cancel_recruitment_campaign(str(active_campaign.get("id", "")))))
+		_card_add(campaign, campaign_card)
+	target.add_child(campaign)
+	var pending: Array[Dictionary] = []
+	for candidate in fleet_workforce.candidates:
+		if str(candidate.get("status", "")) == "candidate" and str(candidate.get("workforce_type", "")) == recruitment_type: pending.append(candidate)
+	pending.sort_custom(func(left: Dictionary, right: Dictionary) -> bool: return str(left.get("name", "")) < str(right.get("name", "")))
+	var page_count := maxi(1, int(ceil(float(pending.size()) / float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
+	candidate_page = clampi(candidate_page, 0, page_count - 1)
+	var first := candidate_page * IDMFleetWorkforceService.MAX_WORKER_PAGE
+	var last := mini(pending.size(), first + IDMFleetWorkforceService.MAX_WORKER_PAGE)
+	var heading := _management_card("Candidate review", "%d awaiting a decision" % pending.size())
+	if pending.is_empty(): _card_add(heading, _empty_state("No candidates yet", "Generate an individual candidate or launch a recruitment campaign."))
+	for index in range(first, last):
+		var candidate: Dictionary = pending[index]
+		var candidate_card := _management_card(str(candidate.get("name", "Candidate")), "%s  ·  %s  ·  Reliability %.0f%%" % [str(candidate.get("vehicle_type", "Vehicle")).capitalize(), ", ".join(PackedStringArray(candidate.get("service_eligibility", []))), float(candidate.get("reliability", 0.0))])
+		var decisions := HBoxContainer.new()
+		decisions.add_child(_button("Accept candidate", func(): _accept_recruitment_candidate(str(candidate.get("id", "")))))
+		decisions.add_child(_button("Reject", func(): _reject_recruitment_candidate(str(candidate.get("id", "")))))
+		_card_add(candidate_card, decisions)
+		_card_add(heading, candidate_card)
+	target.add_child(heading)
+	target.add_child(_pager(first, last, pending.size(), candidate_page, page_count, "_change_candidate_page"))
+
+func _render_operations_vehicles(target: VBoxContainer) -> void:
+	var modes := HBoxContainer.new()
+	for mode_pair in [["My Fleet", "my_fleet"], ["Dealership", "dealership"], ["Used Vehicles", "used"]]:
+		var mode_label := str(mode_pair[0])
+		var mode_value := str(mode_pair[1])
+		var mode_button := _button(mode_label, func(): vehicle_view = mode_value; vehicle_detail_id = ""; catalog_vehicle_type = ""; _refresh())
+		_set_button_variant(mode_button, "selected" if vehicle_view == mode_value else "quiet")
+		mode_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		modes.add_child(mode_button)
+	target.add_child(modes)
+	if not vehicle_detail_id.is_empty():
+		_render_vehicle_detail(target, fleet_workforce.vehicle_by_id(vehicle_detail_id))
+		return
+	if vehicle_view == "my_fleet":
+		var fleet: Array[Dictionary] = []
+		for vehicle in fleet_workforce.vehicles:
+			if str(vehicle.get("ownership", "")) != "disposed" and str(vehicle.get("ownership", "")) != "partner_owned": fleet.append(vehicle)
+		var search := LineEdit.new()
+		search.placeholder_text = "Search model or status"
+		search.text = vehicle_search_text
+		search.text_submitted.connect(_apply_vehicle_search)
+		target.add_child(search)
+		var filtered: Array[Dictionary] = []
+		for vehicle in fleet:
+			if vehicle_search_text.is_empty() or str(vehicle.get("model", "")).to_lower().contains(vehicle_search_text.to_lower()) or str(vehicle.get("status", "")).to_lower().contains(vehicle_search_text.to_lower()): filtered.append(vehicle)
+		var pages := maxi(1, int(ceil(float(filtered.size()) / float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
+		vehicle_page = clampi(vehicle_page, 0, pages - 1)
+		var first := vehicle_page * IDMFleetWorkforceService.MAX_WORKER_PAGE
+		var last := mini(filtered.size(), first + IDMFleetWorkforceService.MAX_WORKER_PAGE)
+		if filtered.is_empty(): target.add_child(_empty_state("Your fleet is ready for its first vehicle" if fleet.is_empty() else "No vehicles match", "Browse the dealership or used marketplace to acquire company vehicles."))
+		for index in range(first, last):
+			var vehicle: Dictionary = filtered[index]
+			var assigned := fleet_workforce.worker_by_id(str(vehicle.get("assigned_worker_id", "")))
+			var card := _management_card(str(vehicle.get("model", "Vehicle")), "%s  ·  %s  ·  %.0f%% condition" % [str(vehicle.get("ownership", "company_owned")).replace("_", " ").capitalize(), str(vehicle.get("status", "available")).capitalize(), float(vehicle.get("condition", 100.0))])
+			_card_add(card, _management_line("Assigned to", str(assigned.get("name", "Unassigned"))))
+			_card_add(card, _button("Open vehicle details", func(): vehicle_detail_id = str(vehicle.get("id", "")); _refresh()))
+			target.add_child(card)
+		target.add_child(_pager(first, last, filtered.size(), vehicle_page, pages, "_change_vehicle_page"))
+	else:
+		target.add_child(_label("Choose a vehicle to review full acquisition terms before committing.", 12, "#91a8ba"))
+		var vehicle_types: Array[String] = ["motorcycle", "car", "van", "truck"]
+		for vehicle_type in vehicle_types:
+			var config: Dictionary = IDMFleetEconomyConfig.VEHICLES[vehicle_type]
+			var base_price := int(round(float(config.get("purchase_sen", 0)) * (0.72 if vehicle_view == "used" else 1.0)))
+			var card := _management_card(str(config.get("label", vehicle_type)), "%s marketplace  ·  %s asking price" % ["Used" if vehicle_view == "used" else "New", _format_rm(float(base_price) / 100.0)])
+			_card_add(card, _management_line("Capacity", str(config.get("capacity", 0))))
+			_card_add(card, _button("Review vehicle and terms", func(): catalog_vehicle_type = vehicle_type; _refresh()))
+			target.add_child(card)
+		if not catalog_vehicle_type.is_empty(): _render_catalog_vehicle_detail(target, catalog_vehicle_type)
+
+func _render_catalog_vehicle_detail(target: VBoxContainer, vehicle_type: String) -> void:
+	var config: Dictionary = IDMFleetEconomyConfig.VEHICLES.get(vehicle_type, {})
+	if config.is_empty(): return
+	var price := int(round(float(config.get("purchase_sen", 0)) * (0.72 if vehicle_view == "used" else 1.0)))
+	var detail := _management_card("Acquisition terms · %s" % str(config.get("label", vehicle_type)), "All purchase prices are gameplay estimates.")
+	_card_add(detail, _management_line("Cash purchase", _format_rm(float(price) / 100.0)))
+	_card_add(detail, _management_line("Finance deposit (25%)", _format_rm(float(round(float(price) * 0.25)) / 100.0)))
+	var finance_principal := float(price) * 0.75
+	_card_add(detail, _management_line("Estimated finance payment / month", _format_rm(round(finance_principal * 0.035) / 100.0)))
+	_card_add(detail, _management_line("Finance interest assumption", "12% annual"))
+	_card_add(detail, _management_line("Lease deposit (10%)", _format_rm(float(round(float(price) * 0.10)) / 100.0)))
+	_card_add(detail, _management_line("Estimated lease / month · 12 months", _format_rm(round(float(price) * 0.035) / 100.0)))
+	_card_add(detail, _management_line("Fuel efficiency", "%.1f km/L" % float(config.get("fuel_km_l", 0))))
+	var actions := HFlowContainer.new()
+	for option in [["Cash purchase", "cash"], ["Finance", "finance"], ["Lease", "lease"]]:
+		var method_label := str(option[0])
+		var method := str(option[1])
+		_card_add(actions, _button(method_label, func(): _confirm_fleet_purchase(vehicle_type, method, vehicle_view == "used")))
+	_card_add(detail, actions)
+	target.add_child(detail)
+
+func _render_vehicle_detail(target: VBoxContainer, vehicle: Dictionary) -> void:
+	target.add_child(_button("‹ Vehicle catalogue", func(): vehicle_detail_id = ""; _refresh()))
+	if vehicle.is_empty(): return
+	var detail := _management_card(str(vehicle.get("model", "Vehicle")), "%s  ·  %s" % [str(vehicle.get("ownership", "")).replace("_", " ").capitalize(), str(vehicle.get("status", "")).capitalize()])
+	_card_add(detail, _management_line("Condition", "%.0f%%" % float(vehicle.get("condition", 100.0))))
+	_card_add(detail, _management_line("Mileage", "%.1f km" % float(vehicle.get("mileage_km", 0.0))))
+	_card_add(detail, _management_line("Assigned partner/employee", str(fleet_workforce.worker_by_id(str(vehicle.get("assigned_worker_id", ""))).get("name", "Unassigned"))))
+	_card_add(detail, _management_line("Finance balance", _format_rm(float(vehicle.get("finance_balance_sen", 0)) / 100.0)))
+	for worker in fleet_workforce.workers:
+		if str(worker.get("workforce_type", "")) == "employee" and str(worker.get("vehicle_id", "")) == "" and str(worker.get("vehicle_type", "")) == str(vehicle.get("category", "")):
+			_card_add(detail, _button("Assign to %s" % str(worker.get("name", "Employee")), func(): _assign_vehicle(str(worker.get("id", "")), str(vehicle.get("id", "")), int(worker.get("rider_id", -1)))))
+	if str(vehicle.get("ownership", "")) == "company_owned" and str(vehicle.get("assigned_worker_id", "")) == "":
+		_card_add(detail, _button("Sell vehicle", func(): _confirm_vehicle_sale(str(vehicle.get("id", "")))))
+	if str(vehicle.get("status", "")) not in ["delivering", "maintenance", "disposed"]:
+		_card_add(detail, _button("Routine service", func(): _maintain_vehicle(str(vehicle.get("id", "")), "routine")))
+		_card_add(detail, _button("Full repair", func(): _maintain_vehicle(str(vehicle.get("id", "")), "repair")))
+	target.add_child(detail)
+
+func _render_operations_maintenance(target: VBoxContainer) -> void:
+	var policy := _management_card("Maintenance policy", "Company vehicles use simulated external workshops")
+	_card_add(policy, _management_line("Automatic service", "On" if bool(fleet_workforce.policies.get("auto_maintenance_enabled", false)) else "Off"))
+	_card_add(policy, _management_line("Service threshold", "%.0f%%" % float(fleet_workforce.policies.get("maintenance_threshold", 45.0))))
+	_card_add(policy, _button("Toggle automatic maintenance", _toggle_automatic_maintenance))
+	var vehicle_panel := _management_card("Company vehicles", "Service and repair affect cash and vehicle availability")
+	var count := 0
+	for vehicle in fleet_workforce.vehicles:
+		if str(vehicle.get("ownership", "")) not in ["company_owned", "leased"]: continue
+		if str(vehicle.get("ownership", "")) == "disposed": continue
+		count += 1
+		var row := _management_card(str(vehicle.get("model", "Vehicle")), "%s  ·  %.0f%%  ·  %s km to service" % [str(vehicle.get("status", "")).capitalize(), float(vehicle.get("condition", 100.0)), str(maxf(0.0, float(vehicle.get("service_interval_km", 0.0)) - (float(vehicle.get("mileage_km", 0.0)) - float(vehicle.get("last_service_mileage_km", 0.0)))) )])
+		var actions := HFlowContainer.new()
+		if str(vehicle.get("status", "")) not in ["delivering", "maintenance", "disposed"]:
+			_card_add(actions, _button("Routine service", func(): _maintain_vehicle(str(vehicle.get("id", "")), "routine")))
+			_card_add(actions, _button("Full repair", func(): _maintain_vehicle(str(vehicle.get("id", "")), "repair")))
+		_card_add(row, actions)
+		_card_add(vehicle_panel, row)
+	if count == 0: _card_add(vehicle_panel, _empty_state("No company vehicles", "Acquire a vehicle from Vehicles when your operation needs one."))
+	target.add_child(policy)
+	target.add_child(vehicle_panel)
+	var partner_panel := _management_card("Partner-owned vehicles", "Independent partners normally fund their own servicing")
+	var partner_count := 0
+	for worker in fleet_workforce.workers:
+		if str(worker.get("workforce_type", "")) != "independent_partner": continue
+		var condition := float(worker.get("vehicle_condition", 100.0))
+		if condition >= 90.0 and str(worker.get("status", "")) != "maintenance": continue
+		partner_count += 1
+		_card_add(partner_panel, _button("%s  ·  %s  ·  %.0f%%  ·  %s" % [str(worker.get("name", "Partner")), str(worker.get("vehicle_type", "vehicle")).capitalize(), condition, str(worker.get("status", "offline")).capitalize()], func(): workforce_view = "profile"; worker_profile_id = str(worker.get("id", "")); _set_operations_section("Workforce")))
+	if partner_count == 0: _card_add(partner_panel, _empty_state("No partner vehicles need attention", "Partner-owned service costs remain separate from company expenses."))
+	target.add_child(partner_panel)
+
+func _render_operations_performance(target: VBoxContainer) -> void:
+	var performance := fleet_workforce.performance_summary()
+	var period_row := HBoxContainer.new()
+	period_row.add_child(_label("Reporting period", 11, "#a8bac8"))
+	var period := OptionButton.new()
+	for name in ["All history", "Last 7 days", "Last 30 days", "Last 365 days"]: period.add_item(name)
+	period.select(clampi(performance_period_index, 0, 3))
+	period.item_selected.connect(func(index: int): performance_period_index = index; _refresh())
+	period_row.add_child(period)
+	target.add_child(period_row)
+	var rating_text := "N/A" if int(performance.get("completed_jobs", 0)) == 0 else "%.1f / 5" % float(performance.get("average_rating", 0.0))
+	var on_time_text := "N/A" if int(performance.get("completed_jobs", 0)) == 0 else "%.1f%%" % (float(performance.get("on_time_rate", 0.0)) * 100.0)
+	var acceptance_text := "N/A" if int(performance.get("workers", 0)) == 0 or int(performance.get("completed_jobs", 0)) == 0 else "%.1f%%" % (float(performance.get("acceptance_rate", 0.0)) * 100.0)
+	var cards := HFlowContainer.new()
+	for pair in [["COMPLETED JOBS", str(performance.get("completed_jobs", 0))], ["ON-TIME RATE", on_time_text], ["ACCEPTANCE", acceptance_text], ["CUSTOMER RATING", rating_text], ["DELIVERIES / HOUR", "N/A" if float(performance.get("utilization_seconds", 0.0)) <= 0.0 else "%.2f" % float(performance.get("deliveries_per_working_hour", 0.0))]]:
+		var metric := _metric_card(pair[0], pair[1])
+		metric.custom_minimum_size.x = _ui_size(104)
+		cards.add_child(metric)
+	target.add_child(cards)
+	target.add_child(_label("KPIs are all-time; the period selector filters history.", 10, "#91a8ba"))
+	var history := _management_card("Historical performance", "Completed-day snapshots · selected: %s" % [ ["All history", "7 days", "30 days", "365 days"][clampi(performance_period_index, 0, 3)] ])
+	var snapshots: Array = fleet_workforce.performance_history
+	var visible_count: int = [snapshots.size(), 7, 30, 365][clampi(performance_period_index, 0, 3)]
+	var first := maxi(0, snapshots.size() - mini(visible_count, 12))
+	if snapshots.is_empty(): _card_add(history, _empty_state("History will appear after the first reporting snapshot", "No historical metrics are fabricated for a new company."))
+	else:
+		var bars := HBoxContainer.new()
+		bars.custom_minimum_size.y = _ui_size(74)
+		for snapshot in snapshots.slice(first):
+			var column := VBoxContainer.new()
+			column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			column.size_flags_vertical = Control.SIZE_EXPAND_FILL
+			var bar := ProgressBar.new()
+			bar.show_percentage = false
+			bar.size_flags_vertical = Control.SIZE_EXPAND_FILL
+			bar.value = clampf(float(snapshot.get("on_time_rate", 0.0)) * 100.0, 0.0, 100.0)
+			column.add_child(bar)
+			column.add_child(_label("%d" % int(snapshot.get("completed_jobs", 0)), 9, "#91a8ba"))
+			bars.add_child(column)
+		_card_add(history, _label("Bars show on-time rate; the number below shows completed jobs.", 10, "#91a8ba"))
+		_card_add(history, bars)
+	target.add_child(history)
+	var ranking := _management_card("Worker rankings", "Ranked by company contribution")
+	var ranked: Array[Dictionary] = fleet_workforce.workers.duplicate()
+	ranked.sort_custom(func(left: Dictionary, right: Dictionary) -> bool: return int(left.get("company_contribution_sen", 0)) > int(right.get("company_contribution_sen", 0)))
+	var pages := maxi(1, int(ceil(float(ranked.size()) / float(IDMFleetWorkforceService.MAX_WORKER_PAGE))))
+	performance_page = clampi(performance_page, 0, pages - 1)
+	var start := performance_page * IDMFleetWorkforceService.MAX_WORKER_PAGE
+	var end := mini(ranked.size(), start + IDMFleetWorkforceService.MAX_WORKER_PAGE)
+	for index in range(start, end):
+		var worker: Dictionary = ranked[index]
+		var detail := fleet_workforce.performance_summary(str(worker.get("id", "")))
+		var row := _management_card("%d  ·  %s" % [index + 1, str(worker.get("name", "Worker"))], "%d jobs  ·  %s contribution  ·  %s on time" % [int(detail.get("completed_jobs", 0)), _format_rm(float(detail.get("company_contribution_sen", 0)) / 100.0), "N/A" if int(detail.get("completed_jobs", 0)) == 0 else "%.0f%%" % (float(detail.get("on_time_rate", 0.0)) * 100.0)])
+		_card_add(row, _button("Open worker profile", func(): _open_worker_profile(str(worker.get("id", "")))))
+		_card_add(ranking, row)
+	if ranked.is_empty(): _card_add(ranking, _empty_state("No workforce rankings yet", "Rankings appear once workers are active."))
+	target.add_child(ranking)
+	target.add_child(_pager(start, end, ranked.size(), performance_page, pages, "_change_performance_page"))
+
+func _render_operations_policies(target: VBoxContainer) -> void:
+	if policy_draft.is_empty(): policy_draft = fleet_workforce.policies.duplicate(true)
+	var summary := _management_card("Policy changes", "Draft values are not applied until you save them.")
+	var comp := _management_card("Compensation", "Rates for newly earned compensation")
+	_add_policy_spinbox(comp, "Independent partner share", "partner_share_bps", 50, 95, 1, 100, "%")
+	_add_policy_spinbox(comp, "Peak-hour incentive cap", "peak_incentive_sen", 0, 50, 0.5, 100, "RM ")
+	_add_policy_spinbox(comp, "Performance bonus", "performance_bonus_sen", 0, 20, 0.5, 100, "RM ")
+	_add_policy_spinbox(comp, "Employee delivery incentive", "employee_delivery_incentive_sen", 0, 20, 0.5, 100, "RM ")
+	_add_policy_spinbox(comp, "Employee base salary / month", "employee_base_salary_sen", 1500, 10000, 50, 100, "RM ")
+	_add_policy_spinbox(comp, "Employer contribution", "employer_contribution_bps", 0, 30, 0.5, 100, "%")
+	target.add_child(comp)
+	var settlement := _management_card("Settlement", "Choose payment cycles for future obligations")
+	_add_policy_schedule(settlement, "Partner payouts", "partner_payout_interval_seconds", [604800.0, 1209600.0], ["Weekly", "Fortnightly"])
+	_add_policy_schedule(settlement, "Employee payroll", "employee_payroll_interval_seconds", [604800.0, 2592000.0], ["Weekly", "Monthly"])
+	target.add_child(settlement)
+	var operating := _management_card("Operating costs", "Configure game estimates; these are not live market quotes")
+	_add_policy_spinbox(operating, "Fuel price / litre", "fuel_price_sen_per_litre", 1, 5, 0.05, 100, "RM ")
+	_add_policy_spinbox(operating, "Office rent / month", "monthly_office_rent_sen", 0, 10000, 50, 100, "RM ")
+	_add_policy_spinbox(operating, "Platform cost / month", "monthly_platform_cost_sen", 0, 2000, 25, 100, "RM ")
+	_add_policy_spinbox(operating, "Annual insurance", "annual_insurance_sen", 0, 5000, 25, 100, "RM ")
+	_add_policy_spinbox(operating, "Annual road tax", "annual_road_tax_sen", 0, 5000, 25, 100, "RM ")
+	_add_policy_spinbox(operating, "Simulated business tax", "simulated_business_tax_bps", 0, 30, 0.5, 100, "%")
+	target.add_child(operating)
+	var maintenance := _management_card("Maintenance", "Partner-owned servicing remains a partner expense")
+	_add_policy_spinbox(maintenance, "Automatic service threshold", "maintenance_threshold", 20, 80, 5, 1, "%")
+	_add_policy_spinbox(maintenance, "Monthly maintenance budget", "maintenance_budget_sen", 0, 25000, 100, 100, "RM ")
+	_add_policy_spinbox(maintenance, "Workshop capacity", "workshop_capacity", 1, 20, 1, 1, " bays")
+	var auto_toggle := CheckButton.new()
+	auto_toggle.text = "Automatic maintenance"
+	auto_toggle.button_pressed = bool(policy_draft.get("auto_maintenance_enabled", false))
+	auto_toggle.toggled.connect(func(value: bool): _set_policy_draft_raw("auto_maintenance_enabled", value))
+	_card_add(maintenance, auto_toggle)
+	target.add_child(maintenance)
+	var obligations := 0
+	for bill in fleet_workforce.upcoming_expenses(): obligations += int(bill.get("amount_sen", 0))
+	_card_add(summary, _management_line("Upcoming scheduled obligations", _format_rm(float(obligations) / 100.0)))
+	_card_add(summary, _label("Tax values are configurable simulation assumptions, not statutory tax advice.", 10, "#91a8ba"))
+	var actions := HBoxContainer.new()
+	_card_add(actions, _button("Discard changes", func(): policy_draft = fleet_workforce.policies.duplicate(true); policy_draft_dirty = false; _refresh()))
+	var save := _button("Save changes", _save_policy_draft)
+	_set_button_variant(save, "action")
+	save.disabled = not policy_draft_dirty
+	policy_save_button = save
+	_card_add(actions, save)
+	_card_add(summary, actions)
+	target.add_child(summary)
+
+func _add_policy_spinbox(card: Control, label_text: String, key: String, minimum: float, maximum: float, increment: float, divisor: float, suffix: String) -> void:
+	var row := HBoxContainer.new()
+	var label := _label(label_text, 11, "#c4d3dd")
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(label)
+	var input := SpinBox.new()
+	input.custom_minimum_size.x = _ui_size(120)
+	input.min_value = minimum
+	input.max_value = maximum
+	input.step = increment
+	input.suffix = suffix
+	input.value = float(policy_draft.get(key, fleet_workforce.policies.get(key, 0))) / divisor
+	input.value_changed.connect(func(value: float): _set_policy_draft_value(key, value, divisor))
+	row.add_child(input)
+	_card_add(card, row)
+
+func _add_policy_schedule(card: Control, label_text: String, key: String, values: Array, labels: Array) -> void:
+	var row := HBoxContainer.new()
+	var label := _label(label_text, 11, "#c4d3dd")
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(label)
+	var picker := OptionButton.new()
+	for index in range(labels.size()): picker.add_item(str(labels[index]), index)
+	var current := float(policy_draft.get(key, fleet_workforce.policies.get(key, values[0])))
+	picker.select(0 if is_equal_approx(current, float(values[0])) else 1)
+	picker.item_selected.connect(func(index: int): _set_policy_draft_raw(key, values[index]))
+	row.add_child(picker)
+	_card_add(card, row)
+
+func _set_policy_draft_value(key: String, value: float, divisor: float) -> void:
+	policy_draft[key] = int(round(value * divisor)) if divisor != 1.0 else value
+	policy_draft_dirty = true
+	if is_instance_valid(policy_save_button): policy_save_button.disabled = false
+
+func _set_policy_draft_raw(key: String, value: Variant) -> void:
+	policy_draft[key] = value
+	policy_draft_dirty = true
+	if is_instance_valid(policy_save_button): policy_save_button.disabled = false
+
+func _save_policy_draft() -> void:
+	if not policy_draft_dirty: return
+	var editable_keys := ["partner_share_bps", "peak_incentive_sen", "performance_bonus_sen", "employee_delivery_incentive_sen", "employee_base_salary_sen", "employer_contribution_bps", "partner_payout_interval_seconds", "employee_payroll_interval_seconds", "fuel_price_sen_per_litre", "monthly_office_rent_sen", "monthly_platform_cost_sen", "annual_insurance_sen", "annual_road_tax_sen", "simulated_business_tax_bps", "maintenance_threshold", "maintenance_budget_sen", "workshop_capacity"]
+	for key in editable_keys:
+		if not fleet_workforce.update_policy(str(key), policy_draft[key]):
+			status_label.text = "Policy value is invalid or unsupported: %s" % str(key)
+			return
+	fleet_workforce.policies["auto_maintenance_enabled"] = bool(policy_draft.get("auto_maintenance_enabled", fleet_workforce.policies.get("auto_maintenance_enabled", false)))
+	policy_draft = fleet_workforce.policies.duplicate(true)
+	policy_draft_dirty = false
+	status_label.text = "Company policies saved"
+	_save_game()
+	_refresh()
+
+func _render_operations_company(target: VBoxContainer) -> void:
+	target.add_child(_label("Company", 18, "#f1f6fa"))
+	var overview := _management_card(player_company_name, "%s  ·  %s  ·  %s" % [IDMServicePricing.label(player_company_service) if player_company_service in IDMServicePricing.service_ids() else "Existing service network", player_starting_location, player_difficulty.capitalize()])
+	var summary := fleet_workforce.workforce_summary()
+	for pair in [["Partners", str(summary.partners)], ["Employees", str(summary.employees)], ["Available", str(summary.available)], ["Active deliveries", str(_busy_count())], ["Waiting bookings", str(_waiting_count())], ["Completed deliveries", str(delivered)], ["Company fleet", str(summary.company_vehicles)]]: _card_add(overview, _management_line(str(pair[0]), str(pair[1])))
+	target.add_child(overview)
+	var finance := fleet_workforce.income_statement()
+	var financial_card := _management_card("Company performance", "Figures from the existing transaction ledger")
+	_card_add(financial_card, _management_line("Platform revenue", _format_rm(float(finance.get("revenue_sen", 0)) / 100.0)))
+	_card_add(financial_card, _management_line("Operating expenses", _format_rm(float(finance.get("expense_sen", 0)) / 100.0)))
+	_card_add(financial_card, _management_line("Net profit", _format_rm(float(finance.get("net_profit_sen", 0)) / 100.0)))
+	target.add_child(financial_card)
+
+func _management_card(title: String, subtitle: String = "") -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var style := _panel_style("#112535", 12)
+	style.content_margin_left = ThemeService.dense_space("sm")
+	style.content_margin_right = ThemeService.dense_space("sm")
+	style.content_margin_top = ThemeService.dense_space("xs")
+	style.content_margin_bottom = ThemeService.dense_space("xs")
+	panel.add_theme_stylebox_override("panel", style)
+	var content := VBoxContainer.new()
+	content.add_theme_constant_override("separation", ThemeService.dense_space("xs"))
+	panel.add_child(content)
+	var heading := _label(title, 13, "#f1f6fa")
+	heading.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	# Godot's smart-wrapped Label reports a one-pixel minimum height before
+	# layout in nested PanelContainer/VBoxContainer trees. Reserve its rendered
+	# line height explicitly so card headings remain visible in Web exports.
+	heading.custom_minimum_size.y = _ui_size(18)
+	content.add_child(heading)
+	if not subtitle.is_empty():
+		var supporting := _label(subtitle, 10, "#91a8ba")
+		supporting.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		supporting.custom_minimum_size.y = _ui_size(16)
+		content.add_child(supporting)
+	return panel
+
+func _card_add(card: Control, child: Control) -> void:
+	if card is PanelContainer and card.get_child_count() > 0:
+		(card.get_child(0) as Control).add_child(child)
+	else:
+		card.add_child(child)
+
+func _management_line(label_text: String, value_text: String, value_color: String = "#c4d3dd") -> HBoxContainer:
+	var row := HBoxContainer.new()
+	var label := _label(label_text, 11, "#91a8ba")
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.custom_minimum_size.y = _ui_size(16)
+	row.add_child(label)
+	var value := _label(value_text, 11, value_color)
+	value.size_flags_horizontal = Control.SIZE_SHRINK_END
+	value.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	value.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	value.custom_minimum_size = Vector2(_ui_size(clampi(value_text.length() * 7, 44, 128)), _ui_size(18))
+	row.add_child(value)
+	return row
+
+func _empty_state(title: String, message: String) -> VBoxContainer:
+	var empty := VBoxContainer.new()
+	var title_label := _label(title, 13, "#f1f6fa")
+	var message_label := _label(message, 11, "#91a8ba")
+	message_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	title_label.custom_minimum_size.y = _ui_size(18)
+	message_label.custom_minimum_size.y = _ui_size(32)
+	empty.add_child(title_label)
+	empty.add_child(message_label)
+	return empty
+
+func _pager(first: int, last: int, total: int, page: int, page_count: int, callback_name: String) -> HBoxContainer:
+	var pager := HBoxContainer.new()
+	var previous := _button("‹", func(): call(callback_name, -1))
+	previous.accessibility_name = "Previous page"
+	previous.custom_minimum_size = Vector2(_ui_size(44), _ui_size(44))
+	pager.add_child(previous)
+	var summary := _label("%d–%d of %d  ·  %d/%d" % [mini(first + 1, total), last, total, page + 1, page_count], 10, "#a8bac8")
+	summary.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	summary.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	pager.add_child(summary)
+	var next := _button("›", func(): call(callback_name, 1))
+	next.accessibility_name = "Next page"
+	next.custom_minimum_size = Vector2(_ui_size(44), _ui_size(44))
+	pager.add_child(next)
+	return pager
+
+func _open_worker_profile(worker_id: String) -> void:
+	worker_profile_id = worker_id
+	workforce_view = "profile"
+	operations_section = "Workforce"
+	_refresh()
+
+func _set_workforce_sort(index: int) -> void:
+	workforce_sort = "level" if index == 1 else "status" if index == 2 else "name"
+	workforce_page = 0
+	_refresh()
+
+func _apply_vehicle_search(query: String) -> void:
+	vehicle_search_text = query.strip_edges()
+	vehicle_page = 0
+	_refresh()
 
 func _render_workforce_finance(target: VBoxContainer) -> void:
 	var income := fleet_workforce.income_statement()
 	var balance := fleet_workforce.balance_sheet()
 	var flow := fleet_workforce.cash_flow_statement()
 	var payouts := int(fleet_workforce._account_credit_balance("partner_payable"))
-	target.add_child(_label("PHASE 2 FINANCIAL RECORDS · SEN-BASED DOUBLE-ENTRY", 11, "#91a8ba"))
+	var intro := _label("PHASE 2 FINANCIAL RECORDS  ·  SEN-BASED DOUBLE-ENTRY", 10, "#91a8ba")
+	target.add_child(intro)
 	if selected_subtab == "Statements":
-		var period_row := HBoxContainer.new()
-		period_row.add_child(_label("Reporting period", 11, "#a8bac8"))
+		var period_card := _management_card("Reporting period", "All values use the same transaction ledger")
 		var period_select := OptionButton.new()
 		period_select.add_item("All history", 0)
 		period_select.add_item("Last 24 hours", 1)
@@ -3434,33 +3813,57 @@ func _render_workforce_finance(target: VBoxContainer) -> void:
 		period_select.add_item("Last 365 days", 4)
 		period_select.select(0 if finance_period_seconds <= 0.0 else 1 if finance_period_seconds == 86400.0 else 2 if finance_period_seconds == 604800.0 else 3 if finance_period_seconds == 2592000.0 else 4)
 		period_select.item_selected.connect(_select_finance_period)
-		period_row.add_child(period_select)
-		target.add_child(period_row)
+		_card_add(period_card, period_select)
+		target.add_child(period_card)
 		var selected_period := fleet_workforce.income_statement_for_period(finance_period_seconds)
 		flow = fleet_workforce.cash_flow_for_period(finance_period_seconds)
-		target.add_child(_label("INCOME STATEMENT", 12, "#40D4E5"))
-		target.add_child(_label("Gross booking value  %s\nPlatform revenue  %s\nOperating expenses  %s\nNet profit  %s" % [_format_rm(float(selected_period.gross_booking_value_sen)/100.0),_format_rm(float(selected_period.revenue_sen)/100.0),_format_rm(float(selected_period.expense_sen)/100.0),_format_rm(float(selected_period.net_profit_sen)/100.0)], 12, "#f1f6fa"))
-		target.add_child(_label("BALANCE SHEET", 12, "#40D4E5"))
-		target.add_child(_label("Assets  %s\nLiabilities  %s\nEquity  %s\nPartner payable  %s · Payroll / bills due  %s\n%s" % [_format_rm(float(balance.assets_sen)/100.0),_format_rm(float(balance.liabilities_sen)/100.0),_format_rm(float(balance.equity_sen)/100.0),_format_rm(float(payouts)/100.0),_format_rm(float(balance.liabilities_due_sen)/100.0),"Reconciled" if balance.balanced else "RECONCILIATION ERROR"], 12, "#f1f6fa" if balance.balanced else "#ef4444"))
-		target.add_child(_label("CASH FLOW", 12, "#40D4E5"))
-		target.add_child(_label("Opening cash %s · Net movement %s · Closing cash %s · %s" % [_format_rm(float(flow.opening_cash_sen)/100.0),_format_rm(float(flow.net_change_sen)/100.0),_format_rm(float(flow.closing_cash_sen)/100.0),"Reconciled" if flow.reconciled else "RECONCILIATION ERROR"], 12, "#f1f6fa" if flow.reconciled else "#ef4444"))
-		target.add_child(_label("CASH FLOW DETAIL  ·  OPERATING %s  ·  INVESTING %s  ·  FINANCING %s" % [_format_rm(float(flow.operating_sen)/100.0),_format_rm(float(flow.investing_sen)/100.0),_format_rm(float(flow.financing_sen)/100.0)], 11, "#c4d3dd"))
-		target.add_child(_label("RECENT TRANSACTIONS", 12, "#40D4E5"))
-		var history_page := fleet_workforce.transaction_history_page(8,finance_history_page)
-		var recent: Array[Dictionary] = history_page.get("items",[])
-		if recent.is_empty(): target.add_child(_label("No posted transactions yet.", 11, "#91a8ba"))
+		var income_card := _management_card("Income Statement", "Recognized platform results for the selected period")
+		_card_add(income_card, _management_line("Gross booking value", _format_rm(float(selected_period.get("gross_booking_value_sen", 0)) / 100.0)))
+		_card_add(income_card, _management_line("Platform revenue", _format_rm(float(selected_period.get("revenue_sen", 0)) / 100.0)))
+		_card_add(income_card, _management_line("Direct and operating expenses", _format_rm(float(selected_period.get("expense_sen", 0)) / 100.0)))
+		_card_add(income_card, _management_line("Net profit", _format_rm(float(selected_period.get("net_profit_sen", 0)) / 100.0), "#40D4E5"))
+		target.add_child(income_card)
+		var balance_card := _management_card("Balance Sheet", "Assets = liabilities + equity")
+		_card_add(balance_card, _management_line("Assets", _format_rm(float(balance.get("assets_sen", 0)) / 100.0)))
+		_card_add(balance_card, _management_line("Liabilities", _format_rm(float(balance.get("liabilities_sen", 0)) / 100.0)))
+		_card_add(balance_card, _management_line("Equity", _format_rm(float(balance.get("equity_sen", 0)) / 100.0)))
+		_card_add(balance_card, _management_line("Partner payable", _format_rm(float(payouts) / 100.0)))
+		_card_add(balance_card, _management_line("Payroll and bills due", _format_rm(float(balance.get("liabilities_due_sen", 0)) / 100.0)))
+		_card_add(balance_card, _label("Reconciled" if bool(balance.get("balanced", false)) else "Reconciliation needs review", 11, "#40D4E5" if bool(balance.get("balanced", false)) else "#ef4444"))
+		target.add_child(balance_card)
+		var flow_card := _management_card("Cash Flow Statement", "Cash movement for the selected period")
+		_card_add(flow_card, _management_line("Opening cash", _format_rm(float(flow.get("opening_cash_sen", 0)) / 100.0)))
+		_card_add(flow_card, _management_line("Operating activities", _format_rm(float(flow.get("operating_sen", 0)) / 100.0)))
+		_card_add(flow_card, _management_line("Investing activities", _format_rm(float(flow.get("investing_sen", 0)) / 100.0)))
+		_card_add(flow_card, _management_line("Financing activities", _format_rm(float(flow.get("financing_sen", 0)) / 100.0)))
+		_card_add(flow_card, _management_line("Net cash movement", _format_rm(float(flow.get("net_change_sen", 0)) / 100.0)))
+		_card_add(flow_card, _management_line("Closing cash", _format_rm(float(flow.get("closing_cash_sen", 0)) / 100.0)))
+		_card_add(flow_card, _label("Reconciled" if bool(flow.get("reconciled", false)) else "Cash movement needs review", 11, "#40D4E5" if bool(flow.get("reconciled", false)) else "#ef4444"))
+		target.add_child(flow_card)
+		var journal := _management_card("Recent transactions", "Posted entries · amounts shown in RM")
+		var history_page := fleet_workforce.transaction_history_page(8, finance_history_page)
+		var recent: Array[Dictionary] = history_page.get("items", [])
+		if recent.is_empty(): _card_add(journal, _empty_state("No posted transactions yet", "Transactions appear when the company earns or pays money."))
 		for transaction in recent:
 			var signed_amount := int(transaction.get("debits_sen", 0))
 			var source_label := str(transaction.get("source_id", "Transaction")).replace("_", " ").capitalize()
-			target.add_child(_label("%s  ·  %s  ·  %s" % [source_label, _format_rm(float(signed_amount)/100.0), _simulation_time_label(float(transaction.get("simulation_seconds", 0.0)))], 11, "#c4d3dd"))
-		if int(history_page.get("page_count",1)) > 1:
-			var history_pager := HBoxContainer.new()
-			history_pager.add_child(_button("Older transactions",func(): _change_finance_history_page(1)))
-			history_pager.add_child(_label("Page %d/%d · %d transactions" % [finance_history_page+1,int(history_page.page_count),int(history_page.transaction_count)],10,"#91a8ba"))
-			history_pager.add_child(_button("Newer transactions",func(): _change_finance_history_page(-1)))
-			target.add_child(history_pager)
+			_card_add(journal, _management_line(source_label, "%s  ·  %s" % [_format_rm(float(signed_amount) / 100.0), _simulation_time_label(float(transaction.get("simulation_seconds", 0.0)))]))
+		if int(history_page.get("page_count", 1)) > 1:
+			var pager := HBoxContainer.new()
+			pager.add_child(_button("‹ Older", func(): _change_finance_history_page(1)))
+			pager.add_child(_label("Page %d/%d  ·  %d entries" % [finance_history_page + 1, int(history_page.page_count), int(history_page.transaction_count)], 10, "#91a8ba"))
+			pager.add_child(_button("Newer ›", func(): _change_finance_history_page(-1)))
+			_card_add(journal, pager)
+		target.add_child(journal)
 	else:
-		target.add_child(_label("PLATFORM SHARE %s · PARTNER PAYABLE %s · COMPANY ASSETS %s · UPCOMING BILLS %s" % [_format_rm(float(income.revenue_sen)/100.0),_format_rm(float(payouts)/100.0),_format_rm(float(balance.vehicles_sen)/100.0),_format_rm(float(balance.liabilities_due_sen)/100.0)], 11, "#c4d3dd"))
+		var summary_card := _management_card("Financial position", "Available cash and workforce-related balances")
+		_card_add(summary_card, _management_line("Cash", _format_rm(cash)))
+		_card_add(summary_card, _management_line("Platform revenue", _format_rm(float(income.get("revenue_sen", 0)) / 100.0)))
+		_card_add(summary_card, _management_line("Partner payouts outstanding", _format_rm(float(payouts) / 100.0)))
+		_card_add(summary_card, _management_line("Company vehicles", _format_rm(float(balance.get("vehicles_sen", 0)) / 100.0)))
+		_card_add(summary_card, _management_line("Upcoming bills", _format_rm(float(balance.get("liabilities_due_sen", 0)) / 100.0)))
+		target.add_child(summary_card)
+		_card_add(summary_card, _label("Amounts are based on transactions posted to this save.", 10, "#91a8ba"))
 
 func _select_finance_period(index: int) -> void:
 	finance_period_seconds = [0.0, 86400.0, 604800.0, 2592000.0, 31536000.0][clampi(index, 0, 4)]
@@ -3481,6 +3884,14 @@ func _simulation_time_label(seconds: float) -> String:
 
 func _set_operations_section(section: String) -> void:
 	operations_section = section
+	_refresh()
+
+func _open_order_on_map(order_id: int) -> void:
+	selected_order = order_id
+	selected_tab = "Map"
+	selected_subtab = "City"
+	sheet_expanded = true
+	waiting_bookings_page_open = false
 	_refresh()
 
 func _apply_workforce_search(query: String) -> void:
@@ -3615,7 +4026,9 @@ func _confirm_fleet_purchase(vehicle_type: String, method: String, is_used: bool
 	var config: Dictionary = IDMFleetEconomyConfig.VEHICLES.get(vehicle_type,{})
 	var purchase := int(round(float(config.get("purchase_sen",0))*(0.72 if is_used else 1.0)))
 	var due := purchase if method == "cash" else int(round(float(purchase)*(0.25 if method == "finance" else 0.1)))
-	var detail := "%s %s via %s. %s due now." % ["Used" if is_used else "New",str(config.get("label",vehicle_type)),method,_format_rm(float(due)/100.0)]
+	var monthly_payment := int(round(float(purchase - due) * 0.035)) if method == "finance" else int(round(float(purchase) * 0.035)) if method == "lease" else 0
+	var payment_text := " · estimated monthly %s" % _format_rm(float(monthly_payment) / 100.0) if monthly_payment > 0 else ""
+	var detail := "%s %s via %s. %s due now%s." % ["Used" if is_used else "New",str(config.get("label",vehicle_type)),method,_format_rm(float(due)/100.0),payment_text]
 	_confirm_fleet_action("Confirm vehicle acquisition",detail,func(): _purchase_vehicle_with_used(vehicle_type,method,is_used))
 
 func _confirm_vehicle_sale(vehicle_id: String) -> void:
@@ -3739,6 +4152,7 @@ func _metric_card(title: String, value: String) -> Control:
 	card.add_child(stack)
 	var heading := _label(title, ThemeService.font_size("caption"), "#9db1c1")
 	heading.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	heading.custom_minimum_size.y = _ui_size(18)
 	stack.add_child(heading)
 	var amount := _label(value, ThemeService.font_size("metric"), "#f1f6fa")
 	var amount_size := 16 if value.length() <= 10 else 14 if value.length() <= 14 else 13
