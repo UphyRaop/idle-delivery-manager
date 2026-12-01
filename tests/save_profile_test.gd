@@ -19,6 +19,9 @@ func _run() -> void:
 	game.set_script(load("res://scripts/game.gd"))
 	root.add_child(game)
 	await process_frame
+	# The headless run may skip the expensive bundled road-graph build while
+	# retaining real bundled place and spawn data for profile behavior.
+	game.set("road_network_available", true)
 	var legacy_path := "user://delivery_ops_session_legacy_test.json"
 	game.set("save_path", legacy_path)
 	game.set("legacy_map_mode", true)

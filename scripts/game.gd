@@ -51,6 +51,7 @@ var player_company_service := ""
 var player_difficulty := "standard"
 var player_starting_location := "Kuala Lumpur"
 var elapsed := 0.0
+var order_spawn_accumulator := 0.0
 var autosave_elapsed := 0.0
 var next_order_id := 1
 var next_rider_id := 1
@@ -71,6 +72,7 @@ var geographic_service := IDMGeographicService.new()
 var road_router := IDMRoadRouter.new()
 var simulation_clock := IDMSimulationClock.new()
 var fleet_workforce := IDMFleetWorkforceService.new()
+var service_management := IDMServiceManagementService.new()
 var route_simulations: Dictionary = {}
 var geographic_map_available := false
 var road_network_available := false
@@ -122,6 +124,22 @@ var booking_operations_filter := "active"
 var vehicle_page := 0
 var performance_page := 0
 var performance_period_index := 0
+var service_management_section := "Services"
+var service_price_draft: Dictionary = {}
+var service_price_dirty := false
+var service_price_save_button: Button
+var merchant_name_input: LineEdit
+var restaurant_name_input: LineEdit
+var merchant_contract_price_input: SpinBox
+var merchant_contract_discount_input: SpinBox
+var merchant_contract_days_input: SpinBox
+var selected_service_detail := ""
+var service_booking_search := ""
+var service_booking_search_draft := ""
+var service_booking_service_filter := "all"
+var service_booking_status_filter := "all"
+var service_booking_page := 0
+var selected_booking_detail_id := -1
 var performance_sort := "contribution"
 var worker_profile_id := ""
 var workforce_view := "directory"
@@ -176,8 +194,12 @@ const DEFAULT_CITY_CENTER := Vector2(101.69, 3.14)
 const DEFAULT_CITY_ZOOM := 10.7
 
 func _ready() -> void:
+	# Headless gameplay suites that explicitly disable geography can skip the
+	# expensive regional graph build. Production and map/routing tests always use
+	# the bundled OSM graph unless this test-only environment flag is set.
+	var skip_osm_initialization := OS.get_environment("IDM_SKIP_OSM_INIT") == "1"
 	geographic_map_available = geographic_service.load_data()
-	road_network_available = road_router.load_network()
+	road_network_available = false if skip_osm_initialization else road_router.load_network()
 	_load_map_texture()
 	_load_save_catalog()
 	_load_active_save_path()
@@ -339,8 +361,22 @@ func _advance_simulation_tick() -> void:
 	# Preserve excess elapsed time at high speeds instead of dropping it after a
 	# long frame or creating only one booking when several intervals passed.
 	elapsed += STEP
-	while elapsed >= ORDER_INTERVAL:
-		elapsed -= ORDER_INTERVAL
+	order_spawn_accumulator += STEP
+	var due_contract_bookings := service_management.advance(STEP)
+	for due_contract in due_contract_bookings:
+		if _spawn_order(due_contract): service_management.consume_merchant_booking(str(due_contract.get("id", "")))
+	for service_order in orders:
+		if str(service_order.get("status", "")) == "Waiting restaurant preparation" and elapsed >= float(service_order.get("restaurant_ready_seconds", INF)):
+			service_order["status"] = "On route to delivery"
+			service_order["restaurant_pickup_seconds"] = elapsed
+	for receivable in service_management.receivables:
+		if str(receivable.get("status", "")) == "outstanding" and elapsed >= float(receivable.get("due_seconds", INF)):
+			var settlement := fleet_workforce.settle_merchant_receivable(int(receivable.get("booking_id", -1)), int(receivable.get("amount_sen", 0)), float(receivable.get("due_seconds", 0.0)))
+			if settlement.get("ok", false):
+				service_management.record_receivable_settled(int(receivable.get("booking_id", -1)))
+				cash += float(settlement.get("cash_delta_sen", 0)) / 100.0
+	while order_spawn_accumulator >= ORDER_INTERVAL:
+		order_spawn_accumulator -= ORDER_INTERVAL
 		_spawn_order()
 	for rider in riders:
 		if rider.get("status", "") != "busy":
@@ -348,6 +384,9 @@ func _advance_simulation_tick() -> void:
 		var rider_id := int(rider.get("id", -1))
 		if route_simulations.has(rider_id):
 			var simulation: IDMRouteSimulation = route_simulations[rider_id]
+			var current_leg_order: Dictionary = _find_order(int(rider.get("order_id", -1)))
+			if not current_leg_order.is_empty() and (str(current_leg_order.get("status", "")).begins_with("Waiting") or str(current_leg_order.get("status", "")) == "Passenger waiting · confirm pickup"):
+				continue
 			var distance_before := simulation.travelled_distance_km()
 			var events := simulation.advance(STEP, 1.0)
 			var distance_delta := maxf(0.0, simulation.travelled_distance_km() - distance_before)
@@ -367,9 +406,18 @@ func _advance_simulation_tick() -> void:
 			for route_event in events:
 				var active_order := _find_order(int(rider.get("order_id", -1)))
 				if route_event == "reached_pickup" and not active_order.is_empty():
-					active_order["status"] = "On route to delivery"
-					status_label.text = "Partner %02d collected the parcel" % rider_id
+					var service_id := str(active_order.get("service_type", "parcel_logistics"))
+					active_order["pickup_confirmed_seconds"] = elapsed
+					if service_id == "food_delivery" and elapsed < float(active_order.get("restaurant_ready_seconds", 0.0)):
+						active_order["status"] = "Waiting restaurant preparation"
+					else:
+						active_order["status"] = "On route to delivery"
+						active_order["passenger_picked_up"] = service_id == "e_hailing"
+					status_label.text = "Partner %02d confirmed pickup" % rider_id
 				elif route_event == "delivered":
+					var delivered_order := _find_order(int(rider.get("order_id", -1)))
+					if not breakdown and not delivered_order.is_empty() and _maybe_handle_delivery_failure(delivered_order, rider):
+						continue
 					_finish_delivery(rider)
 					if breakdown:
 						rider["status"] = "offline"
@@ -948,10 +996,7 @@ func _refresh_waiting_bookings_page() -> void:
 	for child in waiting_bookings_page_list.get_children():
 		waiting_bookings_page_list.remove_child(child)
 		child.queue_free()
-	var waiting_orders: Array[Dictionary] = []
-	for order in orders:
-		if str(order.get("status", "")) == "Waiting":
-			waiting_orders.append(order)
+	var waiting_orders := _waiting_orders_by_priority()
 	if waiting_orders.is_empty():
 		waiting_bookings_page_list.add_child(_label("No waiting bookings right now.", 14, "#a8bac8"))
 		return
@@ -1028,6 +1073,18 @@ func _refresh_waiting_bookings_page_deferred() -> void:
 	waiting_bookings_refresh_queued = false
 	if waiting_bookings_page_open:
 		_refresh_waiting_bookings_page()
+
+func _waiting_orders_by_priority() -> Array[Dictionary]:
+	var waiting_orders: Array[Dictionary] = []
+	for order in orders:
+		if str(order.get("status", "")) == "Waiting": waiting_orders.append(order)
+	waiting_orders.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var priority_a := int(a.get("express_priority", 0))
+		var priority_b := int(b.get("express_priority", 0))
+		if priority_a != priority_b: return priority_a > priority_b
+		return float(a.get("created_seconds", 0.0)) < float(b.get("created_seconds", 0.0))
+	)
+	return waiting_orders
 
 func _open_waiting_bookings_page() -> void:
 	if not is_instance_valid(waiting_bookings_page):
@@ -2440,14 +2497,44 @@ func _apply_theme_to_ui() -> void:
 		var label: Label = node
 		label.add_theme_color_override("font_color", ThemeService.resolve_existing_text(label.get_theme_color("font_color")))
 
-func _spawn_order() -> void:
+func _spawn_order(contract: Dictionary = {}, forced_service_id: String = "") -> bool:
+	if service_management.services.is_empty():
+		service_management.begin_new_session(player_company_service if not player_company_service.is_empty() else "parcel_logistics")
 	if orders.size() >= 5:
 		for index in orders.size():
 			if orders[index]["status"] == "Delivered":
 				orders.remove_at(index)
 				break
 		if orders.size() >= 5:
-			return
+			return false
+	var service_id := ""
+	if not forced_service_id.is_empty():
+		service_id = forced_service_id
+	elif not contract.is_empty():
+		service_id = str(contract.get("service_id", "merchant_delivery"))
+	else:
+		var available_counts: Dictionary = {}
+		for active_service in service_management.active_service_ids():
+			var eligible_count := 0
+			if active_service == "food_delivery" and service_management.restaurants.is_empty():
+				available_counts[active_service] = 0
+				continue
+			for candidate_partner in riders:
+				if _partner_is_eligible_for_order(candidate_partner, {"status":"Waiting", "service_type":active_service}): eligible_count += 1
+			available_counts[active_service] = eligible_count
+		var game_hour := int(floor(elapsed / 3600.0)) % 24
+		var founder_service := player_company_service if IDMServiceExpansionConfig.SERVICE_IDS.has(player_company_service) else "parcel_logistics"
+		# Honour the selected founding service for its first generated booking;
+		# after that, active services share the market-demand selection.
+		if service_management.is_active(founder_service) and int(service_management.services[founder_service].get("bookings_created", 0)) == 0:
+			service_id = founder_service
+		else:
+			service_id = service_management.select_service_for_demand(game_hour, available_counts, int(floor(elapsed / 86400.0)) % 7)
+		if service_id.is_empty():
+			return false
+	if not service_management.is_active(service_id):
+		return false
+	if service_id == "food_delivery" and service_management.restaurants.is_empty(): return false
 	var viewport_size := get_viewport_rect().size
 	var min_x := 0.12
 	var max_x := 0.60
@@ -2463,7 +2550,7 @@ func _spawn_order() -> void:
 	if geographic_map_available and not legacy_map_mode:
 		if not road_network_available:
 			status_label.text = road_router.last_error if road_router.last_error != "" else "Road routing data is unavailable"
-			return
+			return false
 		for attempt in 20:
 			pickup = road_router.random_location_for_view(viewport_size)
 			destination = _random_order_location(viewport_size)
@@ -2472,11 +2559,11 @@ func _spawn_order() -> void:
 			if pickup.distance_to(destination) < 0.025:
 				continue
 			dropoff_route = road_router.route_between_uv(pickup, destination)
-			if dropoff_route.get("ok", false) and _has_reachable_partner(pickup):
+			if dropoff_route.get("ok", false) and _has_reachable_partner(pickup, service_id):
 				break
-		if not dropoff_route.get("ok", false) or not _has_reachable_partner(pickup):
+		if not dropoff_route.get("ok", false) or not _has_reachable_partner(pickup, service_id):
 			status_label.text = "No connected road job is available in this area yet"
-			return
+			return false
 	else:
 		pickup = Vector2(randf_range(min_x, max_x), randf_range(min_y, max_y))
 		destination = Vector2(randf_range(min_x, max_x), randf_range(min_y, max_y))
@@ -2493,7 +2580,7 @@ func _spawn_order() -> void:
 				continue
 			if pickup.distance_to(destination) >= 0.025:
 				dropoff_route = road_router.route_between_uv(pickup, destination)
-				if dropoff_route.get("ok", false) and _has_reachable_partner(pickup):
+				if dropoff_route.get("ok", false) and _has_reachable_partner(pickup, service_id):
 					duplicate_point = false
 					for existing in orders:
 						if existing["status"] != "Delivered" and destination.distance_to(existing["destination"]) < 0.06:
@@ -2502,16 +2589,55 @@ func _spawn_order() -> void:
 					if not duplicate_point:
 						break
 	if duplicate_point:
-		return
-	var service_id: String = player_company_service if player_company_service in IDMServicePricing.service_ids() else IDMServicePricing.service_ids().pick_random()
+		return false
 	var route_distance_km := float(dropoff_route.get("distance_km", 0.0))
 	var route_eta_seconds := float(dropoff_route.get("estimated_time_seconds", 0.0))
-	var price_quote := IDMServicePricing.quote(service_id, route_distance_km, route_eta_seconds)
-	var estimated_fare := float(price_quote.get("total_rm", randi_range(55, 105)))
+	var max_cargo_weight := 15.0
+	var max_cargo_volume := 60.0
+	for candidate_partner in riders:
+		var candidate_vehicle := str(candidate_partner.get("vehicle_type", "motorcycle"))
+		if service_management.vehicle_compatible(service_id, candidate_vehicle, {"parcel_weight_kg":0.0,"parcel_volume_l":0.0}):
+			var vehicle_capacity: Dictionary = IDMServiceExpansionConfig.VEHICLE_CARGO.get(candidate_vehicle, {})
+			max_cargo_weight = maxf(max_cargo_weight, float(vehicle_capacity.get("weight_kg", 15.0)))
+			max_cargo_volume = maxf(max_cargo_volume, float(vehicle_capacity.get("volume_l", 60.0)))
+	var parcel_weight := randf_range(0.1, max_cargo_weight) if service_id in ["parcel_logistics", "merchant_delivery"] else 0.0
+	var parcel_volume := minf(max_cargo_volume, maxf(1.0, parcel_weight * randf_range(1.0, 3.0))) if parcel_weight > 0.0 else 0.0
+	var parcel_option: String = ["economy", "standard", "scheduled"][randi_range(0, 2)] if service_id == "parcel_logistics" else "standard"
+	var has_six_seater := false
+	for candidate_partner in riders:
+		if str(candidate_partner.get("vehicle_type", "")) == "passenger_mpv": has_six_seater = true; break
+	var ride_class: String = ["economy", "comfort", "premium"][randi_range(0, 2)] if service_id == "e_hailing" else "economy"
+	var passenger_count := randi_range(5, 6) if service_id == "e_hailing" and has_six_seater and randi_range(0, 9) == 0 else randi_range(1, 4) if service_id == "e_hailing" else 0
+	if service_id == "e_hailing":
+		ride_class = "six_seater" if passenger_count > 4 else ride_class
+	var contract_discount := int(contract.get("discount_bps", 0))
+	if not contract.is_empty(): contract_discount = service_management.effective_contract_discount_bps(contract)
+	var price_quote := service_management.quote(service_id, route_distance_km, route_eta_seconds / 60.0, parcel_weight, parcel_option, ride_class, contract_discount)
+	var estimated_fare_sen := int(price_quote.get("fare_sen", 0))
+	if not contract.is_empty() and int(contract.get("agreed_price_sen", 0)) > 0:
+		estimated_fare_sen = int(floor(float(contract.get("agreed_price_sen", estimated_fare_sen)) * float(10000 - contract_discount) / 10000.0))
+		price_quote["fare_sen"] = estimated_fare_sen
+		price_quote["total_rm"] = float(estimated_fare_sen) / 100.0
+		var contract_price_snapshot: Dictionary = price_quote.get("pricing_snapshot", {}).duplicate(true)
+		contract_price_snapshot["contract_id"] = str(contract.get("id", ""))
+		contract_price_snapshot["agreed_price_sen"] = int(contract.get("agreed_price_sen", estimated_fare_sen))
+		contract_price_snapshot["merchant_discount_bps"] = contract_discount
+		contract_price_snapshot["final_fare_sen"] = estimated_fare_sen
+		price_quote["pricing_snapshot"] = contract_price_snapshot
+	var estimated_fare := float(estimated_fare_sen) / 100.0
 	var order := {
 		"id": next_order_id,
 		"service_type": service_id,
 		"price_quote": price_quote,
+		"fare_sen": estimated_fare_sen,
+		"created_seconds": elapsed,
+		"parcel_weight_kg": parcel_weight,
+		"parcel_volume_l": parcel_volume,
+		"parcel_category": service_management.parcel_category(parcel_weight, parcel_volume) if parcel_weight > 0.0 else "",
+		"parcel_option": parcel_option,
+		"passenger_count": passenger_count,
+		"required_seats": passenger_count,
+		"ride_class": ride_class,
 		"pickup": pickup,
 		"destination": destination,
 		"pickup_latitude": geographic_service.uv_to_geo(pickup).y if geographic_map_available and not legacy_map_mode else null,
@@ -2525,10 +2651,40 @@ func _spawn_order() -> void:
 		"route_distance_km": route_distance_km,
 		"route_eta_seconds": route_eta_seconds,
 	}
+	if service_id == "parcel_logistics" and parcel_option == "scheduled":
+		order["scheduled_window_start"] = elapsed + randf_range(3600.0, 21600.0)
+		order["scheduled_window_end"] = float(order.scheduled_window_start) + 7200.0
+		order["deadline_seconds"] = float(order.scheduled_window_end)
+	elif service_id == "parcel_logistics":
+		order["deadline_seconds"] = elapsed + float(IDMServiceExpansionConfig.PARCEL_OPTIONS[parcel_option].commitment_seconds)
+	else:
+		order["deadline_seconds"] = elapsed + 14400.0
+	if service_id == "food_delivery":
+		var restaurant := service_management.choose_restaurant()
+		if restaurant.is_empty(): return false
+		order["restaurant_name"] = str(restaurant.get("name", "Restaurant"))
+		order["restaurant_id"] = str(restaurant.get("id", ""))
+		order["restaurant_ready_seconds"] = elapsed + randf_range(180.0, 600.0)
+		order["food_reference"] = "FD-%05d" % next_order_id
+		restaurant["bookings"] = int(restaurant.get("bookings", 0)) + 1
+	if service_id == "express_logistics": order["express_priority"] = 1
+	if service_id in ["parcel_logistics", "food_delivery", "merchant_delivery", "express_logistics"]:
+		order["delivery_failure_roll"] = service_management.rng.randf()
+		order["delivery_failure_reason_roll"] = service_management.rng.randf()
+	if not contract.is_empty():
+		order["merchant_id"] = str(contract.get("merchant_id", ""))
+		order["contract_id"] = str(contract.get("id", ""))
+		order["merchant_contract_id"] = str(contract.get("id", ""))
+		order["contract_settlement_days"] = int(contract.get("settlement_days", IDMServiceExpansionConfig.MERCHANT_DEFAULT_SETTLEMENT_DAYS))
+		order["defer_customer_cash"] = true
+	service_management.services[service_id]["bookings_created"] = int(service_management.services[service_id].get("bookings_created", 0)) + 1
+	if not contract.is_empty(): service_management.record_contract_booking(str(contract.get("id", "")))
+	service_management.record_booking_created(order)
 	orders.append(order)
 	next_order_id += 1
 	_save_game()
 	_refresh()
+	return true
 
 func _random_order_location(view_size: Vector2) -> Vector2:
 	# Keep new booking pins clear of the HUD, simulation buttons, compact map
@@ -2577,20 +2733,27 @@ func _partner_is_eligible_for_order(partner: Dictionary, order: Dictionary) -> b
 	if not _partner_is_available(partner) or order.is_empty() or not fleet_workforce.is_worker_dispatch_available(int(partner.get("id", -1))):
 		return false
 	var service := str(order.get("service_type", "parcel_logistics"))
-	var vehicle := str(partner.get("vehicle_type", ""))
+	if not service_management.services.is_empty() and not service_management.is_active(service) and not bool(order.get("continue_after_service_suspension",false)): return false
+	var partner_id := int(partner.get("id", -1))
+	var worker_id := str(fleet_workforce.rider_worker_index.get(partner_id, ""))
+	var worker := fleet_workforce.worker_by_id(worker_id)
+	var vehicle := str(partner.get("vehicle_type", worker.get("vehicle_type", "")))
+	var vehicle_instance: Dictionary = {}
+	if str(worker.get("workforce_type", "")) == "employee":
+		var company_vehicle := fleet_workforce.vehicle_by_id(str(worker.get("vehicle_id", "")))
+		if not company_vehicle.is_empty():
+			vehicle = str(company_vehicle.get("category", vehicle))
+			vehicle_instance = company_vehicle
 	var eligibility: Array = partner.get("service_eligibility", [])
 	# Old saves do not carry capability metadata; keep those partners usable.
 	if not eligibility.is_empty() and not eligibility.has(service):
 		return false
-	if vehicle != "":
-		var allowed := true
-		match vehicle:
-			"motorcycle": allowed = service in ["food_delivery", "parcel_logistics", "express_logistics"]
-			"car": allowed = service in ["food_delivery", "parcel_logistics", "e_hailing", "express_logistics"]
-			"van", "truck": allowed = service in ["parcel_logistics", "express_logistics"]
-			_: allowed = false
-		if not allowed:
-			return false
+	var compatibility_order := order.duplicate(true)
+	var vehicle_spec: Dictionary = IDMFleetEconomyConfig.VEHICLES.get(vehicle, {}).duplicate(true)
+	for key in ["cargo_weight_kg", "cargo_volume_l", "seats", "passenger"]:
+		if vehicle_instance.has(key): vehicle_spec[key] = vehicle_instance[key]
+	compatibility_order["vehicle_spec"] = vehicle_spec
+	if not service_management.vehicle_compatible(service, vehicle, compatibility_order): return false
 	var required_capacity := float(order.get("required_capacity", 0.0))
 	if required_capacity > 0.0 and float(partner.get("capacity", 0.0)) < required_capacity:
 		return false
@@ -2612,12 +2775,14 @@ func _partner_capacity_for_vehicle(vehicle_type: String) -> float:
 
 func _partner_service_capabilities(vehicle_type: String, preferred_service: String) -> Array[String]:
 	var capabilities: Array[String] = []
-	for service in ["food_delivery", "parcel_logistics", "e_hailing", "express_logistics"]:
-		if vehicle_type == "motorcycle" and service in ["food_delivery", "parcel_logistics", "express_logistics"]:
+	for service in IDMServiceExpansionConfig.SERVICE_IDS:
+		if vehicle_type == "motorcycle" and service in ["food_delivery", "parcel_logistics", "merchant_delivery", "express_logistics"]:
 			capabilities.append(service)
-		elif vehicle_type == "car":
+		elif vehicle_type == "car" and service in ["food_delivery", "parcel_logistics", "e_hailing", "merchant_delivery", "express_logistics"]:
 			capabilities.append(service)
-		elif vehicle_type in ["van", "truck"] and service in ["parcel_logistics", "express_logistics"]:
+		elif vehicle_type == "passenger_mpv" and service in ["food_delivery", "parcel_logistics", "e_hailing", "merchant_delivery", "express_logistics"]:
+			capabilities.append(service)
+		elif vehicle_type in ["van", "truck"] and service in ["parcel_logistics", "merchant_delivery", "express_logistics"]:
 			capabilities.append(service)
 	return capabilities
 
@@ -2654,6 +2819,7 @@ func _eligible_partner_candidates(order: Dictionary) -> Array[Dictionary]:
 	var interrupted := str(order.get("status", "")) == "Interrupted" and bool(order.get("cargo_on_board", false))
 	if order.is_empty() or (str(order.get("status", "")) != "Waiting" and not interrupted):
 		return candidates
+	if float(order.get("scheduled_window_start", 0.0)) > elapsed: return candidates
 	var pickup_uv: Vector2 = _as_vector2(order.get("interrupted_position", ""), order.get("destination", Vector2.ZERO)) if interrupted else _as_vector2(order.get("pickup", ""), order.get("destination", Vector2.ZERO))
 	var resume_data: Dictionary = order.get("interrupted_route_resume", {}) if interrupted else {}
 	var approach_anchor: Vector2 = _as_vector2(resume_data.get("anchor", ""), pickup_uv) if not resume_data.is_empty() else pickup_uv
@@ -2742,7 +2908,10 @@ func _dispatch(order_id: int, requested_partner_id: int = -1) -> void:
 	for candidate in ordered_candidates:
 		var offered_rider_id := int(candidate.get("rider_id",-1))
 		var offer_result := fleet_workforce.resolve_booking_offer(offered_rider_id,order_id,float(candidate.get("pickup_distance_km",0.0)))
+		service_management.record_dispatch_offer(order_id, bool(offer_result.get("accepted",false)))
+		order["offer_attempts"] = int(order.get("offer_attempts",0)) + 1
 		if bool(offer_result.get("accepted",false)):
+			order["offer_accepts"] = int(order.get("offer_accepts",0)) + 1
 			selected_candidate = candidate
 			break
 		declined_count += 1
@@ -2791,6 +2960,8 @@ func _dispatch(order_id: int, requested_partner_id: int = -1) -> void:
 	rider["status"] = "busy"
 	rider["order_id"] = order_id
 	order["current_partner_distance_km"] = 0.0
+	order["dispatched_seconds"] = elapsed
+	order["partner_id"] = str(fleet_workforce.rider_worker_index.get(rider_id, ""))
 	fleet_workforce.set_worker_delivering(rider_id, true)
 	order["rider"] = rider_id
 	selected_order = order_id
@@ -2844,17 +3015,85 @@ func _interrupt_booking_for_breakdown(rider: Dictionary, simulation: IDMRouteSim
 	_save_game()
 	_refresh()
 
+func _maybe_handle_delivery_failure(order: Dictionary, rider: Dictionary) -> bool:
+	if str(order.get("service_type", "parcel_logistics")) == "e_hailing": return false
+	if int(order.get("delivery_attempts",0)) > 0 or float(order.get("delivery_failure_roll",1.0)) >= 0.025:
+		return false
+	var reason := "Recipient unavailable" if float(order.get("delivery_failure_reason_roll",0.0)) < 0.5 else "Incorrect delivery address"
+	var rider_id := int(rider.get("id",-1))
+	var route_simulation: IDMRouteSimulation = route_simulations.get(rider_id)
+	var current := _as_vector2(rider.get("position", ""), Vector2.ZERO)
+	if route_simulation != null:
+		order["prior_route_distance_km"] = float(order.get("prior_route_distance_km",0.0)) + route_simulation.total_distance_km()
+	order["prior_partner_distance_km"] = float(order.get("prior_partner_distance_km",0.0)) + float(order.get("current_partner_distance_km",0.0))
+	order["current_partner_distance_km"] = 0.0
+	order["cargo_on_board"] = true
+	order["interrupted_position"] = current
+	order["delivery_issue_reason"] = reason
+	order["delivery_attempts"] = 1
+	order["return_to_sender"] = false
+	order["status"] = "Interrupted"
+	order["rider"] = -1
+	rider["status"] = "ready"
+	rider["order_id"] = -1
+	rider.erase("route_state")
+	route_simulations.erase(rider_id)
+	fleet_workforce.set_worker_delivering(rider_id,false)
+	service_management.record_failure(str(order.get("service_type","parcel_logistics")),int(order.get("id",-1)))
+	status_label.text = "Delivery attempt failed · %s · retry or return to sender" % reason
+	_save_game()
+	_refresh()
+	return true
+
+func _continue_delivery_after_issue(order_id: int, return_to_sender: bool) -> void:
+	var order := _find_order(order_id)
+	if order.is_empty() or str(order.get("status","")) != "Interrupted" or not bool(order.get("cargo_on_board",false)): return
+	var anchor := _as_vector2(order.get("interrupted_position",""),Vector2.ZERO)
+	var target := _as_vector2(order.get("pickup",""),Vector2.ZERO) if return_to_sender else _as_vector2(order.get("destination",""),Vector2.ZERO)
+	if not geographic_map_available or legacy_map_mode:
+		status_label.text = "Road routing is required to retry or return this delivery"; _refresh(); return
+	var dropoff := road_router.route_between_uv(anchor,target)
+	if not dropoff.get("ok",false):
+		status_label.text = "No connected road route is available; cargo remains at the recorded location"; _refresh(); return
+	var stationary := {"ok":true,"points":[anchor,anchor],"segment_lengths_km":[],"segment_times_seconds":[],"distance_km":0.0,"estimated_time_seconds":0.0}
+	order["interrupted_route_resume"] = {"anchor":anchor,"approach_route":stationary,"dropoff_route":dropoff}
+	order["return_to_sender"] = return_to_sender
+	_dispatch(order_id)
+
 func _finish_delivery(rider: Dictionary) -> void:
 	var order := _find_order(rider["order_id"])
 	if order.is_empty() or str(order.get("status", "")) == "Delivered":
 		return
 	if not str(order.get("status", "")).begins_with("On route") or int(order.get("rider", -1)) != int(rider.get("id", -2)):
 		return
+	if bool(order.get("return_to_sender", false)):
+		order["status"] = "Returned"
+		order["returned_at"] = Time.get_unix_time_from_system()
+		order.erase("cargo_on_board")
+		order.erase("interrupted_position")
+		rider["status"] = "ready"
+		fleet_workforce.set_worker_delivering(int(rider.get("id", -1)), false)
+		rider["order_id"] = -1
+		rider.erase("route_state")
+		rider["position"] = order.get("pickup", rider.get("position", Vector2.ZERO))
+		route_simulations.erase(int(rider.get("id", -1)))
+		status_label.text = "Booking returned to sender · no delivery revenue posted"
+		_save_game()
+		_refresh()
+		return
 	var route_distance := float(order.get("route_distance_km", 0.0))
 	var route_simulation: IDMRouteSimulation = route_simulations.get(int(rider.get("id", -1)))
 	if route_simulation != null:
 		route_distance = float(order.get("prior_route_distance_km", 0.0)) + route_simulation.total_distance_km()
-	var settlement := fleet_workforce.record_completed_booking(order, rider, route_distance,float(order.get("current_partner_distance_km",route_distance)))
+	var defer_cash := bool(order.get("defer_customer_cash", false))
+	order["delivered_on_time"] = elapsed <= float(order.get("deadline_seconds", float(order.get("created_seconds", elapsed)) + 14400.0))
+	order["vehicle_category"] = str(rider.get("vehicle_type", ""))
+	var quality_rating := 4.7 if bool(order.get("delivered_on_time", false)) else 3.8
+	if float(order.get("prior_route_distance_km", 0.0)) > 0.0: quality_rating -= 0.4
+	order["customer_rating"] = clampf(quality_rating, 1.0, 5.0)
+	order["proof_of_delivery"] = "POD-%06d" % int(order.get("id", 0))
+	order["pickup_duration_seconds"] = maxf(0.0, float(order.get("pickup_confirmed_seconds", elapsed)) - float(order.get("dispatched_seconds", elapsed)))
+	var settlement := fleet_workforce.record_completed_booking(order, rider, route_distance,float(order.get("current_partner_distance_km",route_distance)),defer_cash)
 	if not settlement.get("ok", false):
 		status_label.text = "Delivery recorded, but settlement needs review: %s" % str(settlement.get("error", "unknown"))
 		return
@@ -2867,6 +3106,15 @@ func _finish_delivery(rider: Dictionary) -> void:
 	delivered += 1
 	order["status"] = "Delivered"
 	order["delivered_at"] = Time.get_unix_time_from_system()
+	service_management.record_completion(order, settlement, elapsed)
+	if str(order.get("service_type", "")) == "food_delivery":
+		for restaurant in service_management.restaurants:
+			if str(restaurant.get("id", "")) == str(order.get("restaurant_id", "")):
+				restaurant["completed"] = int(restaurant.get("completed", 0)) + 1
+				break
+	if defer_cash:
+		var receivable_result := service_management.add_receivable(order, int(settlement.get("gross_booking_sen", 0)), service_management.receivable_due_seconds(order))
+		if not receivable_result.get("ok", false): status_label.text = "Merchant receivable needs review: %s" % str(receivable_result.get("error", "unknown"))
 	rider["status"] = "ready"
 	fleet_workforce.set_worker_delivering(int(rider.get("id", -1)), false)
 	rider["order_id"] = -1
@@ -3025,6 +3273,7 @@ func _refresh() -> void:
 				var compact_eta := "  ·  ~%d min" % eta_minutes if eta_minutes > 0 else ""
 				order_list.add_child(_label("%s  ·  WAITING  ·  %s%s" % [service_name, _format_rm(float(selected.get("payout", 0.0))), compact_eta], 11, "#a8bac8"))
 				if sheet_expanded:
+					_add_service_booking_details(selected, order_list)
 					var pickup_uv: Vector2 = selected.get("pickup", Vector2.ZERO)
 					var destination_uv: Vector2 = selected.get("destination", Vector2.ZERO)
 					var pickup_geo := geographic_service.uv_to_geo(pickup_uv)
@@ -3093,6 +3342,11 @@ func _refresh() -> void:
 			totals_row.add_child(_metric_card("COMPLETED JOBS", str(delivered)))
 			order_list.add_child(_label("Revenue and costs reflect completed deliveries in this save.", 11, "#91a8ba"))
 			_render_workforce_finance(order_list)
+			var merchant_finance := service_management.merchant_reports()
+			var merchant_card := _management_card("Merchant receivables", "Contract revenue recorded as earned; collection settles separately")
+			_card_add(merchant_card, _management_line("Outstanding", _format_rm(float(merchant_finance.get("outstanding_receivables_sen", 0)) / 100.0)))
+			_card_add(merchant_card, _management_line("Overdue", _format_rm(float(merchant_finance.get("overdue_receivables_sen", 0)) / 100.0)))
+			order_list.add_child(merchant_card)
 		"Settings":
 			if selected_subtab == "Preferences":
 				order_list.add_child(_label("APPEARANCE", 11, "#91a8ba"))
@@ -3216,8 +3470,13 @@ func _render_operations_bookings(target: VBoxContainer) -> void:
 		var card := _management_card("Booking %s  ·  %s" % [str(booking_id), IDMServicePricing.short_label(str(order.get("service_type", "parcel_logistics")))], "%s  ·  %s" % [state, _format_rm(float(order.get("payout", 0.0)))])
 		_card_add(card, _management_line("Assigned partner", "Partner %02d" % int(order.get("rider", -1)) if int(order.get("rider", -1)) >= 0 else "Unassigned"))
 		if state == "Interrupted":
-			_card_add(card, _label("Cargo remains at the breakdown location.", 11, "#f0ad68"))
-			_card_add(card, _button("Assign eligible replacement", func(): _dispatch(booking_id)))
+			if order.has("delivery_issue_reason"):
+				_card_add(card, _label("%s · cargo remains at recorded location." % str(order.get("delivery_issue_reason", "Delivery issue")), 11, "#f0ad68"))
+				_card_add(card, _button("Retry delivery", func(): _continue_delivery_after_issue(booking_id, false)))
+				_card_add(card, _button("Return to sender", func(): _continue_delivery_after_issue(booking_id, true)))
+			else:
+				_card_add(card, _label("Cargo remains at the breakdown location.", 11, "#f0ad68"))
+				_card_add(card, _button("Assign eligible replacement", func(): _dispatch(booking_id)))
 		else:
 			_card_add(card, _button("Review on map", func(): _open_order_on_map(booking_id)))
 		_card_add(booking_panel, card)
@@ -3694,17 +3953,374 @@ func _save_policy_draft() -> void:
 	_refresh()
 
 func _render_operations_company(target: VBoxContainer) -> void:
-	target.add_child(_label("Company", 18, "#f1f6fa"))
+	target.add_child(_label("Company management", 18, "#f1f6fa"))
+	var section_row := HBoxContainer.new()
+	section_row.add_theme_constant_override("separation", ThemeService.dense_space("xs"))
+	target.add_child(section_row)
+	for section in ["Services", "Bookings", "Pricing", "Analytics", "Merchants"]:
+		var tab := _button(section, func(): service_management_section = section; _refresh())
+		tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		tab.custom_minimum_size.y = _ui_size(42)
+		_set_button_variant(tab, "selected" if service_management_section == section else "quiet")
+		section_row.add_child(tab)
+	match service_management_section:
+		"Bookings": _render_service_bookings(target)
+		"Pricing": _render_service_pricing(target)
+		"Analytics": _render_service_analytics(target)
+		"Merchants": _render_merchants(target)
+		_: _render_service_detail(target) if not selected_service_detail.is_empty() else _render_services(target)
+
+func _render_services(target: VBoxContainer) -> void:
 	var overview := _management_card(player_company_name, "%s  ·  %s  ·  %s" % [IDMServicePricing.label(player_company_service) if player_company_service in IDMServicePricing.service_ids() else "Existing service network", player_starting_location, player_difficulty.capitalize()])
 	var summary := fleet_workforce.workforce_summary()
 	for pair in [["Partners", str(summary.partners)], ["Employees", str(summary.employees)], ["Available", str(summary.available)], ["Active deliveries", str(_busy_count())], ["Waiting bookings", str(_waiting_count())], ["Completed deliveries", str(delivered)], ["Company fleet", str(summary.company_vehicles)]]: _card_add(overview, _management_line(str(pair[0]), str(pair[1])))
 	target.add_child(overview)
-	var finance := fleet_workforce.income_statement()
-	var financial_card := _management_card("Company performance", "Figures from the existing transaction ledger")
-	_card_add(financial_card, _management_line("Platform revenue", _format_rm(float(finance.get("revenue_sen", 0)) / 100.0)))
-	_card_add(financial_card, _management_line("Operating expenses", _format_rm(float(finance.get("expense_sen", 0)) / 100.0)))
-	_card_add(financial_card, _management_line("Net profit", _format_rm(float(finance.get("net_profit_sen", 0)) / 100.0)))
-	target.add_child(financial_card)
+	for service_id in IDMServiceExpansionConfig.SERVICE_IDS:
+		var definition: Dictionary = service_management.service_definition(str(service_id))
+		var state: Dictionary = service_management.service_state(str(service_id))
+		var active := service_management.is_active(str(service_id))
+		var status := str(state.get("status", "inactive")).capitalize()
+		var card := _management_card(str(definition.get("label", service_id)), "%s · %s" % [status, "Bookings %d / completed %d" % [int(state.get("bookings_created", 0)), int(state.get("bookings_completed", 0))]])
+		_card_add(card, _management_line("Activation investment", "RM%.2f" % (float(definition.get("activation_cost_sen", 0)) / 100.0)))
+		_card_add(card, _management_line("Reputation", "%.0f / %.0f" % [service_management.company_reputation_score(), float(definition.get("reputation_required", 0))]))
+		var permit_id := str(definition.get("permit", ""))
+		var permit: Dictionary = service_management.permits.get(permit_id, {})
+		var permit_ready := not bool(definition.get("permit_required", false)) or str(permit.get("status", "")) == "valid"
+		var permit_label := "Valid (existing save)" if bool(permit.get("legacy_grandfathered", false)) else "Valid" if permit_ready else "Required"
+		_card_add(card, _management_line("Simulated operating permit", permit_label, "#45d9ec" if permit_ready else "#f0ad68"))
+		var action_title := "Suspend" if active and str(service_id) != "parcel_logistics" else "Core service" if active else "Activate service" if permit_ready else "Apply for permit"
+		var action := _button(action_title, func():
+			if active and str(service_id) != "parcel_logistics":
+				_confirm_fleet_action("Suspend service", "Stop new %s bookings? Accepted bookings will continue." % str(definition.get("label", service_id)), func(): _suspend_phase3_service(str(service_id)))
+			elif not active:
+				if permit_ready: _activate_phase3_service(str(service_id))
+				else:
+					service_management.obtain_simulated_permit(str(service_id))
+					status_label.text = "Simulated operating permit recorded · review activation requirements"
+					_save_game(); _refresh()
+		)
+		action.custom_minimum_size.y = _ui_size(44)
+		_set_button_variant(action, "action" if not active else "quiet")
+		_card_add(card, action)
+		_card_add(card, _button("Service details", func(): selected_service_detail = str(service_id); _refresh()))
+		target.add_child(card)
+
+func _render_service_detail(target: VBoxContainer) -> void:
+	var service_id := selected_service_detail
+	var definition := service_management.service_definition(service_id)
+	if definition.is_empty():
+		selected_service_detail = ""
+		_render_services(target)
+		return
+	var state := service_management.service_state(service_id)
+	var card := _management_card(str(definition.get("label", service_id)), "%s · %d completed bookings" % [str(state.get("status", "inactive")).capitalize(), int(state.get("bookings_completed", 0))])
+	_card_add(card, _button("Back to services", func(): selected_service_detail = ""; _refresh()))
+	_card_add(card, _management_line("Activation cost", _format_rm(float(definition.get("activation_cost_sen",0))/100.0)))
+	_card_add(card, _management_line("Company reputation required", "%.0f / %.0f" % [service_management.company_reputation_score(), float(definition.get("reputation_required",0))]))
+	var permit_id := str(definition.get("permit", ""))
+	var permit_status := str(service_management.permits.get(permit_id, {}).get("status", "not recorded"))
+	_card_add(card, _management_line("Simulated permit", permit_status.capitalize()))
+	var price: Dictionary = service_management.pricing_policy.get(service_id, {})
+	_card_add(card, _management_line("Base / distance", "%s · RM%.2f/km" % [_format_rm(float(price.get("base_fare_sen",0))/100.0), float(price.get("per_km_sen",0))/100.0]))
+	_card_add(card, _management_line("Minimum fare", _format_rm(float(price.get("minimum_fare_sen",0))/100.0)))
+	_card_add(card, _management_line("Bookings / completed / failed", "%d / %d / %d" % [int(state.get("bookings_created",0)),int(state.get("bookings_completed",0)),int(state.get("bookings_failed",0))]))
+	if service_id == "food_delivery": _card_add(card, _management_line("Restaurant partners", str(service_management.restaurants.size())))
+	if service_id == "merchant_delivery":
+		var report := service_management.merchant_reports()
+		_card_add(card, _management_line("Active contracts / receivables", "%d · %s" % [int(report.active_contracts), _format_rm(float(report.outstanding_receivables_sen)/100.0)]))
+	if service_id == "parcel_logistics": _card_add(card, _management_line("Available parcel classes", "Documents · Small · Medium · Large · Heavy cargo"))
+	if service_id == "e_hailing": _card_add(card, _management_line("Ride classes", "Economy · Comfort · Premium · 6-Seater"))
+	if service_id == "express_logistics": _card_add(card, _management_line("Queue policy", "Priority in waiting queue · current deliveries finish normally"))
+	target.add_child(card)
+
+func _activate_phase3_service(service_id: String) -> void:
+	var eligible := false
+	for partner in riders:
+		var vehicle := str(partner.get("vehicle_type", "motorcycle"))
+		if service_management.vehicle_compatible(service_id, vehicle, {}): eligible = true; break
+	var state_before := service_management.service_state(service_id)
+	var definition := service_management.service_definition(service_id)
+	var activation_cost := int(definition.get("activation_cost_sen", 0)) if not bool(state_before.get("activation_paid", false)) else 0
+	if activation_cost > int(round(cash * 100.0)):
+		status_label.text = "Activation requires RM%.2f available cash" % (float(activation_cost) / 100.0); _refresh(); return
+	if service_management.company_reputation_score() < float(definition.get("reputation_required", 0.0)):
+		status_label.text = "Service reputation requirement not met"; _refresh(); return
+	var result := service_management.activate_service(service_id, int(round(cash * 100.0)), service_management.company_reputation_score(), eligible)
+	if not result.get("ok", false):
+		service_management.services[service_id] = state_before
+		status_label.text = "Service activation blocked: %s" % str(result.get("error", "unknown")); _refresh(); return
+	if activation_cost > 0:
+		var expense := fleet_workforce.pay_service_activation(service_id, activation_cost, int(round(cash * 100.0)))
+		if not expense.get("ok", false):
+			service_management.services[service_id] = state_before
+			status_label.text = "Service activation payment failed"; _refresh(); return
+		cash += float(expense.get("cash_delta_sen", 0)) / 100.0
+		cost_total += float(activation_cost) / 100.0
+	status_label.text = "%s activated" % str(definition.get("label", service_id))
+	_save_game(); _refresh()
+
+func _suspend_phase3_service(service_id: String) -> void:
+	var has_open := false
+	for booking in orders:
+		if str(booking.get("service_type", "")) == service_id and str(booking.get("status", "")) not in ["Delivered", "Cancelled", "Failed", "Returned"]:
+			has_open = true
+			if int(booking.get("rider", -1)) >= 0 or str(booking.get("status", "")) == "Interrupted": booking["continue_after_service_suspension"] = true
+	service_management.suspend_service(service_id, has_open)
+	status_label.text = "Service suspended · accepted bookings remain active"
+	_save_game(); _refresh()
+
+func _render_service_bookings(target: VBoxContainer) -> void:
+	target.add_child(_label("Unified booking queue · shared with map dispatch", 11, "#91a8ba"))
+	if selected_booking_detail_id >= 0:
+		var selected_booking: Dictionary = _phase3_booking_record(selected_booking_detail_id)
+		if not selected_booking.is_empty():
+			_render_service_booking_detail(target, selected_booking)
+			return
+		selected_booking_detail_id = -1
+	var search_row := HBoxContainer.new(); search_row.add_theme_constant_override("separation", ThemeService.dense_space("xs"))
+	var search_input := LineEdit.new(); search_input.placeholder_text = "Search booking ID or service"; search_input.text = service_booking_search_draft; search_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL; search_input.custom_minimum_size.y = _ui_size(44); search_row.add_child(search_input)
+	var search_button := _button("Search", func(): service_booking_search = service_booking_search_draft.strip_edges().to_lower(); service_booking_page = 0; _refresh())
+	search_button.custom_minimum_size = Vector2(_ui_size(68), _ui_size(44)); search_row.add_child(search_button); target.add_child(search_row)
+	search_input.text_changed.connect(func(value: String): service_booking_search_draft = value)
+	var filter_row := HBoxContainer.new(); filter_row.add_theme_constant_override("separation", ThemeService.dense_space("xs"))
+	var service_filter := OptionButton.new(); service_filter.custom_minimum_size.y = _ui_size(40); service_filter.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	service_filter.add_item("All services", 0)
+	for service_index in IDMServiceExpansionConfig.SERVICE_IDS.size(): service_filter.add_item(IDMServicePricing.short_label(IDMServiceExpansionConfig.SERVICE_IDS[service_index]), service_index+1)
+	var selected_service_index := IDMServiceExpansionConfig.SERVICE_IDS.find(service_booking_service_filter) + 1 if service_booking_service_filter != "all" else 0
+	service_filter.select(maxi(0, selected_service_index)); service_filter.item_selected.connect(func(index: int): service_booking_service_filter = "all" if index == 0 else str(IDMServiceExpansionConfig.SERVICE_IDS[index-1]); service_booking_page = 0; _refresh())
+	filter_row.add_child(service_filter)
+	var statuses := ["All statuses", "Waiting", "On route", "Delivered", "Cancelled", "Failed", "Returned", "Expired"]
+	var status_filter := OptionButton.new(); status_filter.custom_minimum_size.y = _ui_size(40); status_filter.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	for index in statuses.size(): status_filter.add_item(statuses[index], index)
+	var selected_status_index := statuses.find(service_booking_status_filter.capitalize()) if service_booking_status_filter != "all" else 0
+	status_filter.select(maxi(0, selected_status_index)); status_filter.item_selected.connect(func(index: int): service_booking_status_filter = "all" if index == 0 else statuses[index].to_lower(); service_booking_page = 0; _refresh())
+	filter_row.add_child(status_filter); target.add_child(filter_row)
+	var by_id: Dictionary = {}
+	for booking in orders: by_id[int(booking.get("id", -1))] = booking.duplicate(true)
+	for completed in service_management.completed_history:
+		var completed_id := int(completed.get("booking_id", -1))
+		if completed_id < 0 or by_id.has(completed_id): continue
+		var archived := completed.duplicate(true)
+		archived["id"] = completed_id; archived["status"] = "Delivered"; archived["payout"] = float(completed.get("gross_booking_sen",0))/100.0
+		archived["route_distance_km"] = float(completed.get("distance_km",0.0)); archived["created_seconds"] = float(completed.get("completed_seconds",0.0)) - float(completed.get("total_duration_seconds",0.0))
+		by_id[completed_id] = archived
+	var bookings: Array[Dictionary] = []
+	for value in by_id.values():
+		var booking: Dictionary = value
+		var service_id := str(booking.get("service_type", booking.get("service_id", "parcel_logistics")))
+		var status := str(booking.get("status", "Waiting"))
+		var status_matches := service_booking_status_filter == "all" or (status.begins_with("On route") and service_booking_status_filter == "on route") or status.to_lower() == service_booking_status_filter
+		var query := service_booking_search
+		var search_matches := query.is_empty() or str(booking.get("id", "")).contains(query) or service_id.contains(query) or IDMServicePricing.short_label(service_id).to_lower().contains(query)
+		if (service_booking_service_filter == "all" or service_id == service_booking_service_filter) and status_matches and search_matches: bookings.append(booking)
+	bookings.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var priority_a := int(a.get("express_priority", 0)) if str(a.get("status", "")) == "Waiting" else -1
+		var priority_b := int(b.get("express_priority", 0)) if str(b.get("status", "")) == "Waiting" else -1
+		if priority_a != priority_b: return priority_a > priority_b
+		return float(a.get("created_seconds",0.0)) > float(b.get("created_seconds",0.0))
+	)
+	if bookings.is_empty():
+		target.add_child(_management_card("No matching bookings", "Clear Search or choose a different service or status filter."))
+		return
+	const PAGE_SIZE := 8
+	var page_count := maxi(1, int(ceil(float(bookings.size()) / float(PAGE_SIZE))))
+	service_booking_page = clampi(service_booking_page, 0, page_count-1)
+	for booking in bookings.slice(service_booking_page*PAGE_SIZE, mini(bookings.size(), (service_booking_page+1)*PAGE_SIZE)):
+		var id := int(booking.get("id", -1))
+		var service := str(booking.get("service_type", booking.get("service_id", "parcel_logistics")))
+		var status := str(booking.get("status", "Waiting"))
+		var card := _management_card("#%05d · %s" % [id, IDMServicePricing.short_label(service)], "%s · %s" % [status, _format_rm(float(booking.get("payout", 0.0)))])
+		var detail_button := _button("Booking details", func(): selected_booking_detail_id = id; _refresh())
+		_card_add(card, detail_button)
+		if by_id.has(id) and _find_order(id).size() > 0: _add_service_booking_details(booking, card.get_child(0) as VBoxContainer)
+		if by_id.has(id) and (status == "Waiting" or status == "Ready for pickup"):
+			var candidates := _eligible_partner_candidates(booking)
+			var recommended := "No eligible worker" if candidates.is_empty() else "Nearest eligible: partner %02d" % int(candidates[0].get("rider_id", -1))
+			_card_add(card, _label(recommended, 10, "#45d9ec" if not candidates.is_empty() else "#f0ad68"))
+			var dispatch := _button("Review and dispatch", func(): selected_order = id; selected_tab = "Map"; sheet_expanded = true; _refresh())
+			dispatch.custom_minimum_size.y = _ui_size(44); _set_button_variant(dispatch, "action"); _card_add(card, dispatch)
+			if status == "Waiting":
+				var cancel := _button("Cancel booking", func(): _confirm_fleet_action("Cancel booking", "Remove this unassigned booking from the queue?", func(): _cancel_phase3_booking(id)))
+				cancel.custom_minimum_size.y = _ui_size(44); _card_add(card, cancel)
+			if float(booking.get("scheduled_window_start",0.0)) > elapsed: _card_add(card, _label("Scheduled · opens in %.1f game hours" % ((float(booking.scheduled_window_start)-elapsed)/3600.0), 10, "#91a8ba"))
+		elif by_id.has(id) and status.begins_with("On route"):
+			_card_add(card, _management_line("Partner", "%02d" % int(booking.get("rider", -1))))
+		elif by_id.has(id) and status == "Interrupted" and bool(booking.get("cargo_on_board", false)):
+			_card_add(card, _label("%s · cargo preserved at its actual road location." % str(booking.get("delivery_issue_reason", "Vehicle breakdown")), 10, "#f0ad68"))
+			if booking.has("delivery_issue_reason"):
+				_card_add(card, _button("Retry delivery", func(): _continue_delivery_after_issue(id, false)))
+				_card_add(card, _button("Return to sender", func(): _continue_delivery_after_issue(id, true)))
+			else:
+				_card_add(card, _button("Assign eligible replacement", func(): _dispatch(id)))
+		target.add_child(card)
+	var pagination := HBoxContainer.new(); pagination.add_theme_constant_override("separation", ThemeService.dense_space("sm"))
+	var previous := _button("Previous", func(): service_booking_page = maxi(0, service_booking_page-1); _refresh()); previous.disabled = service_booking_page <= 0; previous.custom_minimum_size.y = _ui_size(44)
+	var page_label := _label("Page %d / %d · %d booking(s)" % [service_booking_page+1,page_count,bookings.size()], 11, "#a8bac8"); page_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL; page_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	var next := _button("Next", func(): service_booking_page = mini(page_count-1,service_booking_page+1); _refresh()); next.disabled = service_booking_page >= page_count-1; next.custom_minimum_size.y = _ui_size(44)
+	pagination.add_child(previous); pagination.add_child(page_label); pagination.add_child(next); target.add_child(pagination)
+
+func _phase3_booking_record(booking_id: int) -> Dictionary:
+	for booking in orders:
+		if int(booking.get("id", -1)) == booking_id: return booking
+	for record in service_management.completed_history:
+		if int(record.get("booking_id", -1)) == booking_id:
+			var archived := record.duplicate(true); archived["id"] = booking_id; archived["status"] = "Delivered"; archived["payout"] = float(record.get("gross_booking_sen",0))/100.0
+			return archived
+	return {}
+
+func _render_service_booking_detail(target: VBoxContainer, booking: Dictionary) -> void:
+	var service_id := str(booking.get("service_type",booking.get("service_id","parcel_logistics")))
+	var card := _management_card("Booking #%05d · %s" % [int(booking.get("id",-1)),IDMServicePricing.label(service_id)], str(booking.get("status","Unknown")))
+	_card_add(card, _button("Back to bookings", func(): selected_booking_detail_id = -1; _refresh()))
+	_card_add(card, _management_line("Fare / gross booking value", _format_rm(float(booking.get("payout",float(booking.get("gross_booking_sen",0))/100.0)))))
+	_card_add(card, _management_line("Distance / ETA", "%.1f km · %s" % [float(booking.get("route_distance_km",booking.get("distance_km",0.0))), "N/A" if not booking.has("route_eta_seconds") else "%.0f min" % (float(booking.get("route_eta_seconds",0.0))/60.0)]))
+	_card_add(card, _management_line("Created / completed", "%.2f / %.2f game days" % [float(booking.get("created_seconds",0.0))/86400.0,float(booking.get("completed_seconds",0.0))/86400.0]))
+	_card_add(card, _management_line("Partner / vehicle", "%s · %s" % [str(booking.get("partner_id",booking.get("rider","N/A"))),str(booking.get("vehicle_category","N/A"))]))
+	_add_service_booking_details(booking, card.get_child(0) as VBoxContainer)
+	var quote: Dictionary = booking.get("price_quote",booking.get("pricing_snapshot",{}))
+	if not quote.is_empty(): _card_add(card, _management_line("Historical fare snapshot", _format_rm(float(quote.get("final_fare_sen",quote.get("fare_sen",0)))/100.0)))
+	if str(booking.get("status","")) == "Waiting":
+		var dispatch := _button("Review and dispatch", func(): selected_booking_detail_id = -1; selected_order = int(booking.get("id",-1)); selected_tab = "Map"; sheet_expanded = true; _refresh())
+		dispatch.custom_minimum_size.y = _ui_size(44); _set_button_variant(dispatch,"action"); _card_add(card,dispatch)
+	target.add_child(card)
+
+func _add_service_booking_details(booking: Dictionary, target: VBoxContainer) -> void:
+	var service := str(booking.get("service_type", "parcel_logistics"))
+	match service:
+		"parcel_logistics":
+			var schedule := " · scheduled" if float(booking.get("scheduled_window_start",0.0)) > elapsed else ""
+			target.add_child(_label("%s · %.1f kg · %.1f L%s" % [str(booking.get("parcel_category", "Parcel")).replace("_", " ").capitalize(), float(booking.get("parcel_weight_kg",0.0)), float(booking.get("parcel_volume_l",0.0)), schedule], 10, "#91a8ba"))
+		"food_delivery": target.add_child(_label("%s · %s · %s" % [str(booking.get("restaurant_name", "Restaurant")), str(booking.get("food_reference", "Food order")), "preparing" if elapsed < float(booking.get("restaurant_ready_seconds",0.0)) else "ready"], 10, "#91a8ba"))
+		"e_hailing": target.add_child(_label("%d passenger(s) · %s ride · pickup confirmation" % [int(booking.get("passenger_count",1)), str(booking.get("ride_class", "economy")).replace("_", " ").capitalize()], 10, "#91a8ba"))
+		"merchant_delivery": target.add_child(_label("Merchant contract · %s · %d day settlement" % [str(booking.get("contract_id", "account booking")), int(booking.get("contract_settlement_days",0))], 10, "#91a8ba"))
+		"express_logistics": target.add_child(_label("Express priority · standard delivery lifecycle", 10, "#91a8ba"))
+
+func _render_service_pricing(target: VBoxContainer) -> void:
+	target.add_child(_label("Simulated market rate assumptions · amounts in RM", 11, "#91a8ba"))
+	for service_id in IDMServiceExpansionConfig.SERVICE_IDS:
+		var values: Dictionary = service_management.pricing_policy.get(service_id, {}).duplicate(true)
+		var card := _management_card(IDMServicePricing.label(str(service_id)), "Pricing applies to new bookings; accepted fares stay fixed")
+		for spec in [["Base fare", "base_fare_sen"], ["Per km", "per_km_sen"], ["Minimum", "minimum_fare_sen"]]:
+			var row := HBoxContainer.new()
+			var label := _label(str(spec[0]), 11, "#c4d3dd"); label.size_flags_horizontal = Control.SIZE_EXPAND_FILL; row.add_child(label)
+			# Inputs display RM; a 25 sen adjustment is RM 0.25. Setting a 25 RM
+			# step here snapped small base fares down to the RM 1 minimum.
+			var input := SpinBox.new(); input.name = "ServicePrice_%s_%s" % [service_id, str(spec[1])]; input.min_value = 1; input.max_value = 100000; input.step = 0.25; input.custom_minimum_size.x = _ui_size(120); input.prefix = "RM "; input.value = float(values.get(str(spec[1]), 0)) / 100.0
+			input.value_changed.connect(_on_service_price_value_changed.bind(service_id, str(spec[1]), values))
+			row.add_child(input); _card_add(card, row)
+		var adjustment_row := HBoxContainer.new()
+		var adjustment_label := _label("Price adjustment", 11, "#c4d3dd"); adjustment_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL; adjustment_row.add_child(adjustment_label)
+		var adjustment := SpinBox.new(); adjustment.name = "ServicePrice_%s_manual_adjustment_bps" % service_id; adjustment.min_value = 50; adjustment.max_value = 200; adjustment.step = 5; adjustment.suffix = "%"; adjustment.custom_minimum_size.x = _ui_size(120); adjustment.value = float(values.get("manual_adjustment_bps", 10000)) / 100.0
+		adjustment.value_changed.connect(_on_service_price_value_changed.bind(service_id, "manual_adjustment_bps", values))
+		adjustment_row.add_child(adjustment); _card_add(card, adjustment_row)
+		_card_add(card, _label("6 km example · %s" % _format_rm(float(service_management.quote(str(service_id), 6.0, 20.0).get("total_rm", 0.0))), 10, "#91a8ba"))
+		target.add_child(card)
+	var save := _button("Save pricing changes", _save_service_pricing); save.disabled = not service_price_dirty; _set_button_variant(save, "action"); target.add_child(save); service_price_save_button = save
+	if not service_management.is_active("parcel_logistics") and service_management.services.is_empty(): return
+
+func _save_service_pricing() -> void:
+	for service_id in service_price_draft:
+		var result := service_management.update_pricing(str(service_id), service_price_draft[service_id])
+		if not result.get("ok", false): status_label.text = "Pricing validation failed"; return
+	service_price_draft.clear(); service_price_dirty = false; service_price_save_button = null; status_label.text = "Service pricing saved"; _save_game(); _refresh()
+
+func _on_service_price_value_changed(value: float, service_id: String, field: String, defaults: Dictionary) -> void:
+	if not service_price_draft.has(service_id): service_price_draft[service_id] = defaults.duplicate(true)
+	service_price_draft[service_id][field] = int(round(value * 100.0))
+	service_price_dirty = true
+	if is_instance_valid(service_price_save_button): service_price_save_button.disabled = false
+
+func _render_service_analytics(target: VBoxContainer) -> void:
+	var period_names := ["Daily", "Weekly", "Monthly", "Quarterly", "Yearly"]
+	var periods := [86400.0, 604800.0, 2592000.0, 7776000.0, 31536000.0]
+	var selected_index := int(performance_period_index % period_names.size())
+	var period_button := _button("Reporting period · %s · tap to change" % period_names[selected_index], func(): performance_period_index = (performance_period_index + 1) % period_names.size(); _refresh())
+	target.add_child(period_button)
+	for service_id in IDMServiceExpansionConfig.SERVICE_IDS:
+		var report := service_management.service_analytics(str(service_id), periods[selected_index])
+		var prior := service_management.service_analytics(str(service_id), periods[selected_index], maxf(0.0, service_management.simulation_seconds - periods[selected_index]))
+		var card := _management_card(IDMServicePricing.label(str(service_id)), "%d completed · actual transaction history" % int(report.get("completed_bookings", 0)))
+		var period_records: Array[Dictionary] = []
+		var history_cutoff := maxf(0.0, service_management.simulation_seconds - periods[selected_index])
+		for record in service_management.completed_history:
+			if str(record.get("service_id", "")) == str(service_id) and float(record.get("completed_seconds", 0.0)) >= history_cutoff: period_records.append(record)
+		var trend := IDMServiceTrendChart.new(); trend.set_records(period_records); _card_add(card, trend)
+		_card_add(card, _management_line("Gross booking value", _format_rm(float(report.get("gross_booking_sen",0))/100.0)))
+		_card_add(card, _management_line("Recognized revenue", _format_rm(float(report.get("recognized_revenue_sen",0))/100.0)))
+		_card_add(card, _management_line("Partner payouts", _format_rm(float(report.get("partner_payout_sen",0))/100.0)))
+		_card_add(card, _management_line("Operating contribution", _format_rm(float(report.get("operating_contribution_sen",0))/100.0)))
+		_card_add(card, _management_line("Contribution margin", "N/A" if report.get("contribution_margin", null) == null else "%.1f%%" % (float(report.contribution_margin)*100.0)))
+		_card_add(card, _management_line("On-time / rating", "N/A" if report.get("on_time_rate", null) == null else "%.0f%% · %.1f★" % [float(report.on_time_rate)*100.0, float(report.average_rating)]))
+		_card_add(card, _management_line("Acceptance / completion", "N/A" if report.get("acceptance_rate", null) == null else "%.0f%% / %.0f%%" % [float(report.acceptance_rate)*100.0, float(report.completion_rate)*100.0]))
+		_card_add(card, _management_line("Pickup time / cancellations", "N/A · %d" % int(report.get("cancellations",0)) if report.get("average_pickup_duration_seconds",null) == null else "%.1f min · %d" % [float(report.average_pickup_duration_seconds)/60.0,int(report.get("cancellations",0))]))
+		_card_add(card, _management_line("Previous period revenue", _format_rm(float(prior.get("recognized_revenue_sen",0))/100.0) if bool(prior.get("metric_available",false)) else "N/A"))
+		target.add_child(card)
+
+func _cancel_phase3_booking(order_id: int) -> void:
+	var order := _find_order(order_id)
+	if order.is_empty() or str(order.get("status", "")) != "Waiting":
+		status_label.text = "Only unassigned bookings can be cancelled from the queue"; _refresh(); return
+	order["status"] = "Cancelled"
+	order["cancelled_seconds"] = elapsed
+	service_management.record_cancellation(str(order.get("service_type", "parcel_logistics")), order_id)
+	status_label.text = "Booking cancelled before dispatch; no delivery settlement was posted"
+	_save_game(); _refresh()
+
+func _render_merchants(target: VBoxContainer) -> void:
+	target.add_child(_label("Merchant accounts and recurring commercial contracts", 11, "#91a8ba"))
+	var restaurant_card := _management_card("Restaurant partners", "Basic onboarding · restaurants prepare and hand off food bookings")
+	restaurant_name_input = LineEdit.new(); restaurant_name_input.placeholder_text = "Restaurant name"; _card_add(restaurant_card, restaurant_name_input)
+	var restaurant_add := _button("Onboard restaurant", _create_phase3_restaurant); _set_button_variant(restaurant_add, "action"); _card_add(restaurant_card, restaurant_add)
+	for restaurant in service_management.restaurants:
+		_card_add(restaurant_card, _management_line(str(restaurant.get("name", "Restaurant")), "%d bookings · %d delivered" % [int(restaurant.get("bookings", 0)), int(restaurant.get("completed", 0))]))
+	target.add_child(restaurant_card)
+	var reports := service_management.merchant_reports()
+	var summary := _management_card("Receivables", "Revenue is recognized once; settlement posts cash separately")
+	_card_add(summary, _management_line("Outstanding", _format_rm(float(reports.outstanding_receivables_sen)/100.0)))
+	_card_add(summary, _management_line("Overdue", _format_rm(float(reports.overdue_receivables_sen)/100.0)))
+	for invoice in service_management.receivables:
+		var merchant := service_management.merchant_by_id(str(invoice.get("merchant_id", "")))
+		var days_due := maxf(0.0, float(invoice.get("due_seconds", elapsed)) - elapsed) / 86400.0
+		_card_add(summary, _management_line("Booking #%05d · %s" % [int(invoice.get("booking_id",0)), str(merchant.get("name", "Merchant"))], "%s · %s" % [_format_rm(float(invoice.get("amount_sen",0))/100.0), str(invoice.get("status", "outstanding")).capitalize()]))
+		if str(invoice.get("status", "")) == "outstanding": _card_add(summary, _management_line("Payment due", "%.0f game days" % days_due))
+	target.add_child(summary)
+	var create_card := _management_card("Onboard merchant", "Create an account before arranging a contract")
+	merchant_name_input = LineEdit.new(); merchant_name_input.placeholder_text = "Merchant business name"; _card_add(create_card, merchant_name_input)
+	var add_button := _button("Add merchant account", _create_phase3_merchant); _set_button_variant(add_button, "action"); _card_add(create_card, add_button); target.add_child(create_card)
+	var terms_card := _management_card("Commercial contract terms", "Flat agreed rate per booking · volume discount grows after each 20 shipments")
+	merchant_contract_price_input = SpinBox.new(); merchant_contract_price_input.min_value = 1; merchant_contract_price_input.max_value = 1000; merchant_contract_price_input.step = 1; merchant_contract_price_input.value = 8; merchant_contract_price_input.prefix = "RM "; _card_add(terms_card, _management_line("Agreed booking rate", "Edit below")); _card_add(terms_card, merchant_contract_price_input)
+	merchant_contract_discount_input = SpinBox.new(); merchant_contract_discount_input.min_value = 0; merchant_contract_discount_input.max_value = 50; merchant_contract_discount_input.step = 1; merchant_contract_discount_input.value = 5; merchant_contract_discount_input.suffix = "%"; _card_add(terms_card, _management_line("Starting contract discount", "Edit below")); _card_add(terms_card, merchant_contract_discount_input)
+	merchant_contract_days_input = SpinBox.new(); merchant_contract_days_input.min_value = 0; merchant_contract_days_input.max_value = 365; merchant_contract_days_input.step = 1; merchant_contract_days_input.value = 7; merchant_contract_days_input.suffix = " days"; _card_add(terms_card, _management_line("Payment due after", "Edit below")); _card_add(terms_card, merchant_contract_days_input)
+	target.add_child(terms_card)
+	for merchant in service_management.merchants:
+		var card := _management_card(str(merchant.get("name", "Merchant")), "%s · %s" % [str(merchant.get("segment", "SME")), str(merchant.get("status", "active")).capitalize()])
+		for contract_id in merchant.get("contract_ids", []):
+			var contract := service_management.contract_by_id(str(contract_id))
+			if contract.is_empty(): continue
+			_card_add(card, _management_line("%s · agreed booking rate" % IDMServicePricing.short_label(str(contract.service_id)), _format_rm(float(contract.agreed_price_sen)/100.0)))
+			_card_add(card, _management_line("Starting / volume discount", "%.1f%% / %.1f%%" % [float(contract.get("discount_bps",0))/100.0, float(service_management.effective_contract_discount_bps(contract))/100.0]))
+			_card_add(card, _management_line("Contract status / expiry", "%s · %.0f days" % [str(contract.get("status", "inactive")).capitalize(), maxf(0.0,float(contract.get("end_seconds",elapsed))-elapsed)/86400.0]))
+		_card_add(card, _button("Add Merchant Delivery contract", func(): _create_phase3_contract(str(merchant.id), int(round(merchant_contract_price_input.value * 100.0)), int(round(merchant_contract_discount_input.value * 100.0)), int(merchant_contract_days_input.value))))
+		target.add_child(card)
+	if service_management.merchants.is_empty(): target.add_child(_management_card("No merchant accounts", "Create an account to configure recurring contract shipments."))
+
+func _create_phase3_merchant() -> void:
+	if not is_instance_valid(merchant_name_input): return
+	var result := service_management.add_merchant(merchant_name_input.text, "SME", player_starting_location)
+	if not result.get("ok", false): status_label.text = "Merchant setup failed: %s" % str(result.get("error", "invalid details")); _refresh(); return
+	status_label.text = "Merchant account created"; _save_game(); _refresh()
+
+func _create_phase3_restaurant() -> void:
+	if not is_instance_valid(restaurant_name_input): return
+	var result := service_management.add_restaurant(restaurant_name_input.text, player_starting_location)
+	if not result.get("ok", false): status_label.text = "Restaurant setup failed: %s" % str(result.get("error", "invalid details")); _refresh(); return
+	status_label.text = "Restaurant partner onboarded"; _save_game(); _refresh()
+
+func _create_phase3_contract(merchant_id: String, agreed_price_sen: int = 800, discount_bps: int = 500, settlement_days: int = 7) -> void:
+	var result := service_management.create_contract(merchant_id, "merchant_delivery", agreed_price_sen, discount_bps, settlement_days, elapsed, elapsed + 2592000.0, 86400.0)
+	if not result.get("ok", false): status_label.text = "Contract setup failed: %s" % str(result.get("error", "invalid terms"))
+	else: status_label.text = "30-day parcel shipment contract created"
+	_save_game(); _refresh()
 
 func _management_card(title: String, subtitle: String = "") -> PanelContainer:
 	var panel := PanelContainer.new()
@@ -4767,10 +5383,13 @@ func _build_save_payload() -> Dictionary:
 		"delivered": delivered,
 		"riders": riders,
 		"fleet_workforce": fleet_workforce.to_save(),
+		"service_management": service_management.to_save(),
 		"orders": orders,
 		"next_order_id": next_order_id,
 		"next_rider_id": next_rider_id,
 		"elapsed": elapsed,
+		"simulation_time_seconds": elapsed,
+		"order_spawn_accumulator": order_spawn_accumulator,
 		"speed": speed,
 		"company": {
 			"id": "company_%s" % player_company_service if not player_company_service.is_empty() else "company_legacy",
@@ -5103,13 +5722,30 @@ func _load_game(override_payload: Dictionary = {}) -> void:
 	delivered = int(data.get("delivered", 0))
 	next_order_id = int(data.get("next_order_id", 1))
 	next_rider_id = int(data.get("next_rider_id", 1))
-	elapsed = float(data.get("elapsed", 0))
+	var legacy_elapsed := maxf(0.0, float(data.get("elapsed", 0.0)))
+	var service_payload: Dictionary = data.get("service_management", {}) if data.get("service_management", {}) is Dictionary else {}
+	var workforce_payload: Dictionary = data.get("fleet_workforce", {}) if data.get("fleet_workforce", {}) is Dictionary else {}
+	var saved_domain_time := maxf(float(service_payload.get("simulation_seconds", 0.0)), float(workforce_payload.get("simulation_seconds", 0.0)))
+	var legacy_time_offset := maxf(0.0, saved_domain_time - legacy_elapsed)
+	elapsed = maxf(legacy_elapsed, maxf(saved_domain_time, float(data.get("simulation_time_seconds", 0.0))))
+	order_spawn_accumulator = maxf(0.0, float(data.get("order_spawn_accumulator", fposmod(legacy_elapsed, ORDER_INTERVAL))))
 	var loaded_speed := int(data.get("speed", 1))
 	speed = IDMSimulationClock.normalize_saved_speed(loaded_speed)
 	simulation_clock.set_speed(speed)
+	simulation_clock.simulation_seconds = elapsed
+	simulation_clock.clear_accumulator()
 	orders.assign(data.get("orders", []))
+	if legacy_time_offset > 0.0 and not data.has("simulation_time_seconds"):
+		# Older game saves persisted `elapsed` as the booking spawn remainder.
+		# The Phase 2 domain clocks retained monotonic time; rebase any saved
+		# absolute booking timestamps by the same offset without changing their
+		# durations, routes, status or financial records.
+		for order in orders:
+			for time_key in ["created_seconds", "deadline_seconds", "scheduled_window_start", "scheduled_window_end", "restaurant_ready_seconds", "pickup_confirmed_seconds", "dispatched_seconds", "cancelled_seconds"]:
+				if order.has(time_key): order[time_key] = maxf(0.0, float(order[time_key]) + legacy_time_offset)
 	riders.assign(data.get("riders", []))
 	fleet_workforce.restore_or_migrate(data.get("fleet_workforce", {}), riders, cash, int(data.get("saved_at", 0)))
+	service_management.restore_or_migrate(data.get("service_management", {}), player_company_service, orders, elapsed)
 	if riders.is_empty():
 		save_recovery_required = true
 		return
@@ -5175,6 +5811,7 @@ func _new_game(persist: bool = true) -> void:
 	cost_total = 0.0
 	delivered = 0
 	elapsed = 0.0
+	order_spawn_accumulator = 0.0
 	autosave_elapsed = 0.0
 	next_order_id = 1
 	next_rider_id = 1
@@ -5200,6 +5837,11 @@ func _new_game(persist: bool = true) -> void:
 	followed_rider_id = -1
 	for index in STARTING_RIDERS:
 		var start_position := road_router.random_location_for_view(get_viewport_rect().size) if geographic_map_available and road_network_available else geographic_service.random_road_location(get_viewport_rect().size) if geographic_map_available else Vector2(0.5, 0.5)
+		if geographic_map_available and start_position.x < 0.0:
+			# Fall back to a bundled OSM spawn coordinate if the routing graph is
+			# temporarily unavailable or still initializing. This does not invent
+			# coordinates; dispatch remains gated on a loaded routable graph.
+			start_position = geographic_service.random_road_location(get_viewport_rect().size)
 		var service_profile := player_company_service if player_company_service in IDMServicePricing.service_ids() else "parcel_logistics"
 		var vehicle_type := _partner_vehicle_for_service(service_profile)
 		var rider := {"id": next_rider_id, "status": "ready", "order_id": -1, "remaining": 0.0, "position": start_position, "vehicle_type": vehicle_type, "capacity": _partner_capacity_for_vehicle(vehicle_type), "service_eligibility": _partner_service_capabilities(vehicle_type, service_profile)}
@@ -5211,6 +5853,9 @@ func _new_game(persist: bool = true) -> void:
 		riders.append(rider)
 		next_rider_id += 1
 	fleet_workforce.begin_new_session(riders, cash, int(Time.get_unix_time_from_system()))
+	service_management.begin_new_session(player_company_service if not player_company_service.is_empty() else "parcel_logistics", int(Time.get_unix_time_from_system()))
+	if player_company_service == "food_delivery": service_management.add_restaurant("Founding Restaurant", player_starting_location)
+	if player_company_service == "merchant_delivery": service_management.add_merchant("Founding Merchant", "SME", player_starting_location)
 	if persist:
 		_save_game()
 

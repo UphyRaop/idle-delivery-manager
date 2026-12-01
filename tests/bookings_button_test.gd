@@ -22,6 +22,11 @@ func _run() -> void:
 	await process_frame
 	game.set("player_company_service", "parcel_logistics")
 	game.call("_new_game", false)
+	# This suite covers the Waiting Bookings page and shared dispatch controls;
+	# real road geometry is exercised by route integration tests.
+	game.set("geographic_map_available", false)
+	game.set("road_network_available", false)
+	game.set("legacy_map_mode", true)
 	game.set("paused", true)
 	(game.get("simulation_clock") as Object).call("set_paused", true)
 	game.set("main_menu_active", false)
@@ -29,6 +34,10 @@ func _run() -> void:
 	game.set("selected_tab", "Map")
 	game.set("sheet_expanded", false)
 	game.call("_spawn_order")
+	# This UI test exercises immediate dispatch. Scheduled jobs are covered by
+	# the Phase 3 workflow test and remain unavailable until their window opens.
+	for booking in game.get("orders"):
+		booking["scheduled_window_start"] = 0.0
 	game.call("_refresh")
 	await process_frame
 

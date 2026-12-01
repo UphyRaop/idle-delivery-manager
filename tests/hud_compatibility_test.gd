@@ -54,9 +54,10 @@ func _run() -> void:
 		_check(map_controls.get_global_rect().position.y >= speed_rect.end.y, "map controls remain below the HUD/speed row at %dx%d" % [requested.x, requested.y])
 	root.size = Vector2i(390, 844)
 	await process_frame
-	game.set("safe_insets_css", Vector4(8, 59, 8, 34))
 	game.call("_layout_ui")
 	await process_frame
+	game.set("safe_insets_css", Vector4(8, 59, 8, 34))
+	game.call("_layout_ui")
 	var simulated_viewport: Vector2 = game.get("viewport_size")
 	var simulated_safe: Vector4 = game.get("safe_insets")
 	var notch_hud_rect := hud.get_global_rect()
